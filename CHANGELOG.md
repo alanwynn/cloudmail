@@ -24,6 +24,18 @@ features, nothing a customer must do. Major: something a customer must do, or
 a change to what a licence covers.
 -->
 
+## 1.13.0 - 2026-12-13
+
+### Added
+
+- **A daily check-in with the licence server.** Every deployment now sends its
+  deployment id, its address, the app version and its licence status to
+  `licence.trycloudmail.com` once a day, from the 5-minute cron, starting with
+  the first cron run after a deploy. It does this whether or not anyone has
+  signed in. The answer changes nothing in the app: a failed check-in waits for
+  the next day and never locks anything. Nothing about your mail or your users
+  is sent.
+
 ## 1.12.1 - 2026-12-09
 
 ### Changed
