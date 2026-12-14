@@ -40,7 +40,6 @@ import AutoDraftSettings from "~/components/AutoDraftSettings";
 import AppBrandingSettings from "~/components/settings/AppBrandingSettings";
 import AccessSettings from "~/components/settings/AccessSettings";
 import SystemStatusSettings from "~/components/settings/SystemStatusSettings";
-import UpdatesSettings from "~/components/settings/UpdatesSettings";
 import { usePowerToolsStore, useShowPowerTools } from "~/hooks/usePowerToolsStore";
 import GroupsSettings from "~/components/settings/GroupsSettings";
 import AccessLog from "~/components/settings/AccessLog";
@@ -71,6 +70,7 @@ import { cn } from "~/lib/utils";
 import type { Density, ReadingPanePosition } from "~/services/api";
 import { SettingsLayout } from "~/components/settings/SettingsLayout";
 import {
+  movedSection,
   resolveSection,
   sectionForLegacyHash,
   visibleSections,
@@ -156,12 +156,15 @@ export default function AppSettingsPage() {
     suppressions: <SuppressionsSettings />,
     privacy: <PrivacySettingsSection />,
     status: <SystemStatusSettings />,
-    updates: <UpdatesSettings />,
   };
 
   // Wait for the identity before resolving: until then only the
   // everyone-sections exist and a deep link to an admin page would bounce.
   const ready = !!me;
+  // Updates moved to its own page (profile menu → Updates). Old links, as
+  // `/settings/updates` or `/settings#updates`, still land there.
+  const moved = section ? movedSection(section) : movedSection(location.hash);
+  if (moved) return <Navigate to={`${moved}${location.search}`} replace />;
   const current = resolveSection(section, visible);
   if (ready && !section && !sectionForLegacyHash(location.hash) && current) {
     return <Navigate to={`/settings/${current.id}${location.search}`} replace />;

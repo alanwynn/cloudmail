@@ -20,6 +20,7 @@ import { DEMO } from "~/demo/flag";
 import { demoStorageScript } from "~/demo/storage-script";
 import { initThemeSync, themeInitScript } from "~/hooks/useThemeStore";
 import { registerServiceWorker } from "~/lib/service-worker";
+import { installChunkRecovery } from "~/lib/deployed-version";
 // Imported here for its listener: the browser's install prompt can arrive before any component mounts.
 import "~/lib/install-app";
 import { ApiError } from "~/services/api";
@@ -213,6 +214,8 @@ export default function App() {
 	// Keeps the "System" preference live: without this, the OS flipping to dark
 	// while the tab is open would not be picked up until a reload.
 	useEffect(() => initThemeSync(), []);
+	// After a deploy, an open tab's lazy chunks may be gone: offer a reload.
+	useEffect(() => installChunkRecovery(), []);
 	// Production only: a service worker in dev would cache Vite's modules and
 	// serve stale code across HMR reloads.
 	useEffect(() => {
@@ -270,15 +273,29 @@ export function ErrorBoundary({ error }: { error: unknown }) {
 				<p className="mb-5 text-sm font-light text-text-secondary">
 					{description}
 				</p>
-				<button
-					type="button"
-					onClick={() => {
-						window.location.href = "/";
-					}}
-					className="rounded-[6px] bg-accent px-3 py-1.5 text-xs font-semibold text-accent-foreground"
-				>
-					Go to mail
-				</button>
+				{status === null ? (
+					<p className="mb-4 text-xs text-text-tertiary">If cloudmail was just updated, reloading picks up the new version.</p>
+				) : null}
+				<div className="flex gap-2">
+					{status === null ? (
+						<button
+							type="button"
+							onClick={() => window.location.reload()}
+							className="rounded-[6px] border border-border px-3 py-1.5 text-xs font-semibold text-text-primary"
+						>
+							Reload
+						</button>
+					) : null}
+					<button
+						type="button"
+						onClick={() => {
+							window.location.href = "/";
+						}}
+						className="rounded-[6px] bg-accent px-3 py-1.5 text-xs font-semibold text-accent-foreground"
+					>
+						Go to mail
+					</button>
+				</div>
 			</div>
 		</div>
 	);

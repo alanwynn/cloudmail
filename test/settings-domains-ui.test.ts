@@ -9,6 +9,7 @@ import { contrastRatio, INDIGO_ACCENT, MIN_UI_CONTRAST, parseHex } from "../shar
 import { dnsStatusRows, dnsStatusSummary } from "../shared/domains-ui";
 import { flattenPages, nextPageNumber } from "../shared/paged-list";
 import {
+	movedSection,
 	resolveSection,
 	sectionForLegacyHash,
 	visibleSections,
@@ -59,6 +60,15 @@ describe("settings sections", () => {
 		expect(sectionForLegacyHash("#notifications")).toBe("sending");
 		expect(sectionForLegacyHash("#nope")).toBeNull();
 		expect(sectionForLegacyHash("")).toBeNull();
+	});
+
+	it("sends Updates, which left Settings, to its own page", () => {
+		expect(visibleSections(admin).map((s) => s.id)).not.toContain("updates");
+		expect(movedSection("updates")).toBe("/updates");
+		expect(movedSection("#Updates")).toBe("/updates");
+		for (const name of ["constructor", "toString", "__proto__", "hasOwnProperty", "", undefined]) {
+			expect(movedSection(name), String(name)).toBeNull();
+		}
 	});
 
 	it("falls back to the first visible page for unknown or hidden sections", () => {

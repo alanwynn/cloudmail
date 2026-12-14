@@ -24,8 +24,7 @@ export type SettingsSectionId =
 	| "sending"
 	| "suppressions"
 	| "privacy"
-	| "status"
-	| "updates";
+	| "status";
 
 /**
  * Headings for the settings nav. Nineteen sections in one flat list put
@@ -70,7 +69,6 @@ const ALL: SettingsSectionMeta[] = [
 	{ id: "licence", group: "Workspace", label: "Licence", save: "form" },
 	{ id: "privacy", group: "Workspace", label: "Privacy & retention", save: "form" },
 	{ id: "status", group: "Workspace", label: "System status", save: "autosave" },
-	{ id: "updates", group: "Workspace", label: "Updates", save: "autosave" },
 	{ id: "sending", group: "Sending", label: "Sending & notifications", save: "autosave" },
 	{ id: "suppressions", group: "Sending", label: "Suppressions", save: "form" },
 	{ id: "products", group: "Sending", label: "Products", save: "form" },
@@ -93,7 +91,6 @@ const ADMIN_ONLY = new Set<SettingsSectionId>([
 	"suppressions",
 	"privacy",
 	"status",
-	"updates",
 	"agent-inboxes",
 	"ai-providers",
 ]);
@@ -117,6 +114,14 @@ const LEGACY_HASH: Record<string, SettingsSectionId> = {
 
 export function isSectionId(value: string): value is SettingsSectionId {
 	return ALL.some((s) => s.id === value);
+}
+
+/** Pages that used to be settings sections and now live elsewhere. */
+const MOVED = new Map<string, string>([["updates", "/updates"]]);
+
+/** Where a section that left Settings lives now, from `/settings/<id>` or `#<id>`. A Map, so `constructor` and friends are never a match. */
+export function movedSection(id: string | undefined): string | null {
+	return MOVED.get((id ?? "").replace(/^#/, "").trim().toLowerCase()) ?? null;
 }
 
 /** The section a `#hash` from the old single page points at, if any. */
