@@ -21,7 +21,8 @@ import { ModuleBar } from "~/components/ModuleBar";
 import { useMailboxes } from "~/queries/mailboxes";
 import { useUIStore } from "~/hooks/useUIStore";
 import { useZoneStore } from "~/hooks/useZoneStore";
-import { useCurrentUser, useMarkPersonRead, usePeople, usePeopleInfinite } from "~/queries/people";
+import { useCurrentUser, useMarkPeopleRead, useMarkPersonRead, usePeople, usePeopleInfinite } from "~/queries/people";
+import { toast } from "~/lib/toast";
 import { useIsMobile } from "~/hooks/useMediaQuery";
 import { flattenPages } from "../../shared/paged-list";
 import { cn } from "~/lib/utils";
@@ -54,6 +55,8 @@ export default function EnhancedInboxPage() {
   const { selectedZone } = useZoneStore();
   const { data: mailboxes = [] } = useMailboxes(selectedZone?.domain);
   const markPersonRead = useMarkPersonRead();
+  const markPeopleRead = useMarkPeopleRead();
+  const composeFor = useUIStore((s) => s.composeOptions.mailboxId);
 
   /*
     `?person=<email>` opens that correspondent, which is how the command
@@ -137,6 +140,7 @@ export default function EnhancedInboxPage() {
   }, []);
 
   const clearSelection = useCallback(() => setSelectedIds(new Set()), []);
+  const setSelected = useCallback((ids: string[]) => setSelectedIds(new Set(ids)), []);
 
   const handleMarkPersonRead = useCallback(
     (id: string) => {
@@ -182,6 +186,8 @@ export default function EnhancedInboxPage() {
    */
   const composeMailboxId = useMemo(() => {
     if (mailboxes.length === 0) return null;
+    // "Email selected" names its own mailbox: the open person's is unrelated.
+    if (composeFor && mailboxes.some((m) => m.id === composeFor)) return composeFor;
     const preferred = selectedPerson?.recipients?.[0];
     const match = preferred
       ? mailboxes.find(
@@ -189,7 +195,7 @@ export default function EnhancedInboxPage() {
         )
       : undefined;
     return (match ?? mailboxes[0]).id;
-  }, [mailboxes, selectedPerson]);
+  }, [mailboxes, selectedPerson, composeFor]);
 
   // Composer and agent panel are code-split; fetch them after first paint.
   useEffect(() => preloadAgentPanelWhenIdle({ alsoComposer: true }), []);
@@ -200,6 +206,32 @@ export default function EnhancedInboxPage() {
       prefill: selectedPerson ? { to: selectedPerson.email } : undefined,
     });
   }, [selectedPerson, startCompose]);
+
+  // One message to everyone ticked. From the first configured mailbox: the
+  // open person's mailbox (composeMailboxId) has nothing to do with the ticks.
+  const emailSelected = useCallback(
+    (picked: GroupedPerson[]) => {
+      startCompose({
+        mode: "new",
+        mailboxId: mailboxes[0]?.id,
+        prefill: { to: picked.map((p) => p.email).join(", ") },
+      });
+    },
+    [mailboxes, startCompose],
+  );
+
+  const markSelectedRead = useCallback(
+    (picked: GroupedPerson[]) => {
+      const ids = picked.map((p) => p.id);
+      markPeopleRead.mutate(ids, {
+        onSuccess: (failed) => {
+          if (failed > 0) toast.error(failed === ids.length ? "Could not mark them read." : `Could not mark ${failed} of ${ids.length} people read.`);
+        },
+        onError: () => toast.error("Could not mark them read."),
+      });
+    },
+    [markPeopleRead],
+  );
 
   const banner = error ? (
     <div className="mx-3 mt-2 rounded-[8px] border border-destructive/50 bg-destructive/10 px-3 py-2 md:mx-4">
@@ -233,6 +265,10 @@ export default function EnhancedInboxPage() {
       isAdmin={currentUser?.role === "admin"}
       selectedIds={selectedIds}
       onToggleSelected={toggleSelected}
+      onSetSelected={setSelected}
+      onEmailSelected={emailSelected}
+      onMarkSelectedRead={markSelectedRead}
+      markSelectedBusy={markPeopleRead.isPending}
       onMarkPersonRead={handleMarkPersonRead}
       loadMore={loadMore}
       // No list-level refresh: the toolbar above has one, and two buttons
