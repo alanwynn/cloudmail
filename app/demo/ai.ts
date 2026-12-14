@@ -775,3 +775,44 @@ export function agentReply(store: DemoStore, mailboxId: string, text: string): A
 		},
 	];
 }
+
+// ── Write with AI ───────────────────────────────────────────────────
+
+/**
+ * The composer's "Write with AI" in the demo. Nothing calls a model: a write
+ * turns the instruction into a short, plain message, a rewrite tidies the
+ * draft's spacing and capitals, and a subject is the draft's first sentence.
+ * Enough to show the flow; the real one writes properly.
+ */
+export function composeAssist(body: { action?: unknown; instructions?: unknown; text?: unknown; tone?: unknown }) {
+	const action = body.action === "rewrite" || body.action === "subject" ? body.action : "write";
+	const text = typeof body.text === "string" ? body.text.trim() : "";
+	const instructions = typeof body.instructions === "string" ? body.instructions.trim() : "";
+	const sentence = (s: string) => {
+		const t = s.replace(/\s+/g, " ").trim();
+		if (!t) return t;
+		const capped = t[0]!.toUpperCase() + t.slice(1);
+		return /[.!?]$/.test(capped) ? capped : `${capped}.`;
+	};
+	if (action === "subject") {
+		if (!text) return null;
+		// Skip a greeting that is a line of its own ("Hi Dr. Smith,", "Hi Sam."),
+		// short and with more text below it; a greeting line that carries the
+		// message ("Hi team, the release is delayed.") is the message.
+		const lines = text.split("\n").map((l) => l.trim()).filter(Boolean);
+		const greeting = (l: string) => /^(?:hi|hello|dear|hey)\b/i.test(l) && l.length <= 30 && /[,.!]$/.test(l);
+		const body = lines.length > 1 && greeting(lines[0]!) ? lines.slice(1).join("\n") : lines.join("\n");
+		const first = body.split(/(?<=[!?])\s|(?<=[^A-Z][a-z]\.)\s|\n/).find((l) => l.trim()) ?? "";
+		const subject = first.replace(/[.!?]+$/, "").trim().slice(0, 80);
+		return subject ? { action, subject } : null;
+	}
+	if (action === "rewrite") {
+		if (!text) return null;
+		const paragraphs = text.split(/\n{2,}/).map(sentence).filter(Boolean);
+		return { action, text: paragraphs.join("\n\n") };
+	}
+	if (!instructions) return null;
+	const greeting = body.tone === "formal" ? "Hello," : "Hi,";
+	const points = instructions.split(/,|;| and /i).map(sentence).filter(Boolean);
+	return { action, text: [greeting, points.join(" "), body.tone === "formal" ? "Kind regards," : "Thanks,"].join("\n\n") };
+}
