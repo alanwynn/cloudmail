@@ -543,3 +543,71 @@ describe("delivery reconciler hard bounces", () => {
 		expect(result.hardBounces).toBe(1);
 	});
 });
+
+describe("recordSuppression strict mode", () => {
+	it("swallows a storage failure by default and rethrows it when strict", async () => {
+		const { recordSuppression } = await import("../workers/lib/suppressions");
+		const failing = {
+			addSuppressions: async () => {
+				throw new Error("AuthDO busy");
+			},
+			escalateSuppression: async () => false,
+		};
+		const entry = { address: "a@example.com", reason: "hard_bounce" as const, source: "t" };
+		await expect(recordSuppression(failing as never, entry)).resolves.toBe(false);
+		await expect(recordSuppression(failing as never, entry, Date.now(), { strict: true })).rejects.toThrow("AuthDO busy");
+	});
+
+	it("still reports an already-listed entry as false, not an error, when strict", async () => {
+		const { recordSuppression } = await import("../workers/lib/suppressions");
+		const listed = { addSuppressions: async () => ({ added: 0 }), escalateSuppression: async () => false };
+		const entry = { address: "a@example.com", reason: "hard_bounce" as const, source: "t" };
+		await expect(recordSuppression(listed as never, entry, Date.now(), { strict: true })).resolves.toBe(false);
+	});
+});
+
+describe("strict hard-bounce handling (delivery reconciler)", () => {
+	it("stops the sequence even when the suppression write fails, then rethrows", async () => {
+		const { handleHardBounce } = await import("../workers/lib/suppressions");
+		const h = harness();
+		putSequence(h);
+		(h.store as unknown as { addSuppressions: () => Promise<never> }).addSuppressions = async () => {
+			throw new Error("AuthDO busy");
+		};
+		await expect(
+			handleHardBounce(h.env, { address: "reader@example.org", source: "t", strict: true }),
+		).rejects.toThrow("AuthDO busy");
+		const enrollment = JSON.parse(h.bucket.store.get("sequence-enrollments/enr-1.json")!);
+		expect(enrollment.status).toBe("cancelled");
+	});
+
+	it("does not throw when not strict", async () => {
+		const { handleHardBounce } = await import("../workers/lib/suppressions");
+		const h = harness();
+		putSequence(h);
+		(h.store as unknown as { addSuppressions: () => Promise<never> }).addSuppressions = async () => {
+			throw new Error("AuthDO busy");
+		};
+		await expect(handleHardBounce(h.env, { address: "reader@example.org", source: "t" })).resolves.toBeUndefined();
+	});
+});
+
+describe("strict complaint retry", () => {
+	it("runs the sequence cancel again when the complaint is already stored", async () => {
+		const { handleComplaint } = await import("../workers/lib/suppressions");
+		const h = harness();
+		putSequence(h);
+		const args = { address: "reader@example.org", fromAddress: "hello@product.dev", source: "t", strict: true };
+		// First attempt: suppression stored, cancel fails.
+		const list = h.bucket.list.bind(h.bucket);
+		h.bucket.list = async () => {
+			throw new Error("R2 list failed");
+		};
+		await expect(handleComplaint(h.env, args)).rejects.toThrow("R2 list failed");
+		// Retry: the row exists now, the cancel must still run.
+		h.bucket.list = list;
+		await handleComplaint(h.env, args);
+		const enrollment = JSON.parse(h.bucket.store.get("sequence-enrollments/enr-1.json")!);
+		expect(enrollment.status).toBe("cancelled");
+	});
+});

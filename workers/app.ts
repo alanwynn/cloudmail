@@ -681,7 +681,15 @@ export default {
 
 			// Sends from an alias are filed in the owning mailbox.
 			// Aliases that have since become real mailboxes are excluded.
-			const aliases = await liveAliasMap(env).catch(() => ({}) as Record<string, string>);
+			// If the alias map cannot be read, alias sends are filed under the
+			// alias and skipped; the cursor then must not move past them, so the
+			// tick still reconciles but does not checkpoint.
+			let aliasesComplete = true;
+			const aliases = await liveAliasMap(env).catch((e) => {
+				aliasesComplete = false;
+				console.error("Delivery reconcile: alias map unavailable:", (e as Error).message);
+				return {} as Record<string, string>;
+			});
 
 			for (const zoneTag of zoneTags) {
 				ctx.waitUntil(
@@ -691,20 +699,33 @@ export default {
 						{
 							lookbackMinutes: DEFAULT_LOOKBACK_MINUTES,
 							aliases,
+							// Per-zone high-water mark in the AuthDO: most ticks read
+							// only the last few minutes, a daily full sweep re-reads
+							// the lookback. No row yet (first run after upgrading)
+							// means a full sweep.
+							cursor: {
+								get: () => authStore(env).getDeliveryReconcileCursor(zoneTag),
+								advance: async (hwm, fullSweepAt) => {
+									if (!aliasesComplete) throw new Error("alias map unavailable; window kept for the next tick");
+									return authStore(env).advanceDeliveryReconcileCursor(zoneTag, hwm, fullSweepAt);
+								},
+							},
 							// Provider-reported "no such user" bounces feed the
 							// suppression list and stop sequences.
 							onHardBounce: (address, mailboxId) =>
-								handleHardBounce(env, { address, source: `provider:${mailboxId}` }),
+								// Strict: a failed suppression write throws, so the
+								// reconciler keeps its cursor and retries next tick.
+								handleHardBounce(env, { address, source: `provider:${mailboxId}`, strict: true }),
 							// Provider spam complaints become a permanent `complaint`
 							// suppression for the sending domain.
 							onComplaint: (address, mailboxId) =>
-								handleComplaint(env, { address, fromAddress: mailboxId, source: `provider-complaint:${mailboxId}` }),
+								handleComplaint(env, { address, fromAddress: mailboxId, source: `provider-complaint:${mailboxId}`, strict: true }),
 						},
 					)
 						.then((result) => {
 							if (result.applied || result.failed) {
 								console.log(
-									`delivery reconcile [${zoneTag}]: fetched=${result.fetched} mailboxes=${result.mailboxes} applied=${result.applied} failed=${result.failed}`,
+									`delivery reconcile [${zoneTag}] ${result.mode}: fetched=${result.fetched} mailboxes=${result.mailboxes} applied=${result.applied} failed=${result.failed} advanced=${result.cursorAdvanced}`,
 								);
 							}
 						})
