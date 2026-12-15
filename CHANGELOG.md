@@ -24,6 +24,21 @@ features, nothing a customer must do. Major: something a customer must do, or
 a change to what a licence covers.
 -->
 
+## 1.24.0 - 2026-12-15
+
+### Changed
+
+- **Approvals show the whole conversation.** Opening a message an agent
+  wants to send now shows it in its thread, the way the mailbox shows a
+  conversation: what the other side wrote, what you replied, and the held
+  message last. The held message has a blue border and a label that says it
+  is not sent yet and which agent wrote it. Approve and send, Reject and Edit
+  sit on it. The page now has a list on the left and the conversation on the
+  right, like the mailbox.
+- A held message is shown whole: "Hide signatures" and quote folding don't
+  apply to it, and it never loads images from other sites, even from a sender
+  whose images you always show. A batch shows each recipient's own subject.
+
 ## 1.23.0 - 2026-12-15
 
 ### Changed
