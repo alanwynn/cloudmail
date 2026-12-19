@@ -2261,6 +2261,98 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/mailboxes/{mailboxId}/rules/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Try a rule on recent mail without saving it
+         * @description Runs the rule over the newest stored messages (50 by default, up to 200) and says which would match and what it would do. Nothing is changed or sent.
+         */
+        post: operations["previewRule"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mailboxes/{mailboxId}/rules/{ruleId}/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Why a rule does or does not match a stored message */
+        post: operations["testRule"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mailboxes/{mailboxId}/rules/{ruleId}/runs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Messages a rule matched lately, newest first */
+        get: operations["listRuleRuns"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mailboxes/{mailboxId}/forward-addresses": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Addresses this mailbox may forward to, confirmed or waiting */
+        get: operations["listForwardAddresses"];
+        put?: never;
+        /**
+         * Add a forward address; it must confirm from its own inbox
+         * @description Emails the address a confirmation link (valid 7 days) and tells the mailbox's people. 202 while it waits; 200 when it was already confirmed. With an API token this needs the `forwarding:manage` scope (403 `forwarding_scope_required`).
+         */
+        post: operations["addForwardAddress"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mailboxes/{mailboxId}/forward-addresses/{address}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Remove a forward address */
+        delete: operations["removeForwardAddress"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/mailboxes/{mailboxId}/export": {
         parameters: {
             query?: never;
@@ -3488,6 +3580,168 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/adapters": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The integrations this deployment offers, and which are installed */
+        get: operations["listAdapters"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/adapters/{type}/install": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Install an adapter (administrators)
+         * @description Costs nothing until a connection uses it. With an API token: an administrator's token with `webhooks:manage` or `admin`.
+         */
+        post: operations["installAdapter"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/adapters/{type}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Remove an adapter and every connection made with it (administrators) */
+        delete: operations["removeAdapter"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/connections": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Connections you can manage */
+        get: operations["listConnections"];
+        put?: never;
+        /**
+         * Connect a destination (a Discord channel, say) for some mailboxes
+         * @description `secret` is the adapter's credential (for Discord, the channel webhook URL). It is stored encrypted and never returned. A rule's `notify` action then names the connection's id. `mailboxes: null` (every mailbox) needs an administrator.
+         */
+        post: operations["createConnection"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/connections/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** One connection */
+        get: operations["getConnection"];
+        put?: never;
+        post?: never;
+        /** Delete a connection and its queue */
+        delete: operations["deleteConnection"];
+        options?: never;
+        head?: never;
+        /** Rename, change mailboxes, or replace the credential (which also lifts a pause) */
+        patch: operations["updateConnection"];
+        trace?: never;
+    };
+    "/api/v1/connections/{id}/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Send a sample notification now */
+        post: operations["testConnection"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/connections/{id}/deliveries": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Recent notifications through this connection, newest first */
+        get: operations["listConnectionDeliveries"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/connections/{id}/deliveries/{deliveryId}/retry": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Send one notification again now */
+        post: operations["retryConnectionDelivery"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/connections/{id}/adopt": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Take over a connection paused because its owner lost access (administrators) */
+        post: operations["adoptConnection"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/webhooks": {
         parameters: {
             query?: never;
@@ -3877,7 +4131,7 @@ export interface components {
              * @description Public https:// endpoint.
              */
             url?: string;
-            events?: ("message.received" | "message.sent" | "message.delivery_failed" | "message.bounced" | "message.opened" | "message.clicked" | "deliverability.warning" | "usage.budget_exceeded")[];
+            events?: ("message.received" | "message.reply_received" | "message.sent" | "message.delivery_failed" | "message.bounced" | "message.opened" | "message.clicked" | "deliverability.warning" | "usage.budget_exceeded")[];
             /** @description null means every mailbox (administrators only). */
             mailboxes?: string[] | null;
             enabled?: boolean;
@@ -3901,7 +4155,7 @@ export interface components {
             endpointId?: string;
             eventId?: string;
             /** @enum {string} */
-            eventType?: "message.received" | "message.sent" | "message.delivery_failed" | "message.bounced" | "message.opened" | "message.clicked" | "deliverability.warning" | "usage.budget_exceeded";
+            eventType?: "message.received" | "message.reply_received" | "message.sent" | "message.delivery_failed" | "message.bounced" | "message.opened" | "message.clicked" | "deliverability.warning" | "usage.budget_exceeded";
             /** Format: email */
             mailbox?: string;
             /** @enum {string} */
@@ -5078,7 +5332,15 @@ export interface components {
                 startsAt?: string | null;
                 /** @description End of the auto-reply window. */
                 endsAt?: string | null;
+                /** @description Older form of `audience: known`. */
                 knownSendersOnly?: boolean;
+                /**
+                 * @description Who gets the away message: everyone, people this mailbox has written to, or people at its own domain.
+                 * @enum {string}
+                 */
+                audience?: "everyone" | "known" | "internal";
+                /** @description A different message for senders at the mailbox's own domain; empty uses `message`. */
+                internalMessage?: string;
             };
             autoDraft?: {
                 enabled?: boolean;
@@ -5218,14 +5480,18 @@ export interface components {
         };
         RuleCondition: {
             /** @enum {string} */
-            field: "from" | "to" | "cc" | "recipient" | "subject" | "body" | "has_attachment";
+            field: "from" | "from_domain" | "from_name" | "to" | "cc" | "recipient" | "delivered_to" | "subject" | "body" | "header" | "list_id" | "is_list" | "automated" | "is_reply" | "reply_to_sent" | "has_attachment" | "attachment_name" | "attachment_type" | "size" | "auth" | "spam" | "sender_known" | "always";
             /** @enum {string} */
-            operator: "contains" | "not_contains" | "equals" | "starts_with" | "ends_with" | "domain_is" | "is_true";
+            operator: "contains" | "not_contains" | "equals" | "not_equals" | "starts_with" | "ends_with" | "matches" | "domain_is" | "exists" | "is_true" | "is_false" | "greater_than" | "less_than";
+            /** @description Compared case-insensitively. Not used by is_true, is_false and exists. For size: bytes, or with k or mb (`500k`, `10mb`). */
             value?: string;
+            /** @description For `header` conditions: the header's name, such as `X-Priority`. */
+            name?: string;
         };
         RuleAction: {
             /** @enum {string} */
-            type: "move_to_folder" | "apply_label" | "mark_read" | "star" | "trash" | "set_priority" | "skip_auto_draft";
+            type: "move_to_folder" | "archive" | "apply_label" | "mark_read" | "star" | "trash" | "mark_spam" | "mute_thread" | "set_priority" | "skip_auto_draft" | "forward" | "copy_to_mailbox" | "reply_with_template" | "notify";
+            /** @description Folder id, label id, `high`/`low`, or an address. `forward` needs a confirmed forward address of this mailbox; `copy_to_mailbox` another mailbox here that you can read. */
             value?: string;
         };
         Rule: {
@@ -5238,6 +5504,126 @@ export interface components {
             conditions: components["schemas"]["RuleCondition"][];
             actions: components["schemas"]["RuleAction"][];
             stop_processing?: boolean;
+            /**
+             * @description `received`, or `reply_received`: only replies to mail this mailbox sent.
+             * @enum {string}
+             */
+            trigger?: "received" | "reply_received";
+            /** @description If any of these matches, the rule is skipped. */
+            unless?: components["schemas"]["RuleCondition"][];
+        };
+        RuleOutcome: {
+            folder?: string;
+            labelIds: string[];
+            markRead?: boolean;
+            star?: boolean;
+            /** @enum {string} */
+            priority?: "high" | "low";
+            muteThread?: boolean;
+            skipAutoDraft?: boolean;
+            jobs: {
+                /** @enum {string} */
+                type: "forward" | "copy_to_mailbox";
+                target: string;
+                ruleId?: string;
+            }[];
+        };
+        RulePreview: {
+            /** @description Messages looked at, newest first. */
+            scanned: number;
+            matches: {
+                emailId: string;
+                subject: string;
+                sender: string;
+                date?: string | null;
+                outcome: components["schemas"]["RuleOutcome"];
+            }[];
+        };
+        RuleTest: {
+            rule_id: string;
+            email_id: string;
+            /** @description Whether the rule, as saved, would act on this message (an off rule never does). */
+            matched: boolean;
+            enabled: boolean;
+            /** @enum {string} */
+            trigger: "received" | "reply_received";
+            /** @enum {string} */
+            match_type: "all" | "any";
+            triggerMatched: boolean;
+            conditions: {
+                condition: components["schemas"]["RuleCondition"];
+                matched: boolean;
+            }[];
+            unless: {
+                condition: components["schemas"]["RuleCondition"];
+                matched: boolean;
+            }[];
+            outcome: components["schemas"]["RuleOutcome"] | null;
+        };
+        RuleRun: {
+            ruleId: string;
+            emailId: string;
+            subject?: string | null;
+            sender?: string | null;
+            actions: string[];
+            at: string;
+        };
+        Adapter: {
+            /** @enum {string} */
+            type: "discord";
+            label: string;
+            description: string;
+            /** @description What the credential is. */
+            secretLabel: string;
+            /** @description Where to get it. */
+            secretHelp: string;
+            installed: boolean;
+        };
+        Connection: {
+            /** @description `con_` and 24 hex characters. */
+            id: string;
+            /** @enum {string} */
+            adapter: "discord";
+            name: string;
+            mailboxes: string[] | null;
+            /** @enum {string} */
+            status: "active" | "paused";
+            pausedReason?: string | null;
+            /** @description The end of the credential. The credential itself is never returned. */
+            secretHint: string;
+            createdBy?: string | null;
+            createdAt: string;
+            updatedAt: string;
+        };
+        NotifyDelivery: {
+            id: string;
+            /** @enum {string} */
+            status: "pending" | "sent" | "failed";
+            attempts: number;
+            subject?: string;
+            mailbox?: string;
+            lastStatus?: number | null;
+            lastError?: string | null;
+            createdAt: string;
+            updatedAt: string;
+        };
+        ForwardAddress: {
+            address: string;
+            /** @enum {string} */
+            status: "pending" | "verified";
+            /** @enum {string} */
+            source: "added" | "grandfathered";
+            requestedAt: string;
+            expiresAt?: string | null;
+            verifiedAt?: string | null;
+            requestedBy?: string | null;
+        };
+        ForwardAddressRequest: {
+            address: string;
+            /** @enum {string} */
+            status: "pending" | "verified";
+            /** @description Set when the confirmation email could not be sent. */
+            confirmation_error?: string;
         };
         Template: {
             id: string;
@@ -5299,7 +5685,10 @@ export interface components {
             /** @constant */
             status: "pending_approval";
             approval_id: string;
-            /** Format: uri */
+            /**
+             * Format: uri
+             * @description Full link to the deployment's app (APP_URL or the recorded origin, else the host the request used). It opens the held message inside its conversation, where a person approves or rejects it, and can edit a single pending message.
+             */
             approval_url: string;
             /** Format: date-time */
             expires_at?: string;
@@ -11600,6 +11989,9 @@ export interface operations {
                     conditions: components["schemas"]["RuleCondition"][];
                     actions: components["schemas"]["RuleAction"][];
                     stop_processing?: boolean;
+                    /** @enum {string} */
+                    trigger?: "received" | "reply_received";
+                    unless?: components["schemas"]["RuleCondition"][];
                 };
             };
         };
@@ -11642,6 +12034,9 @@ export interface operations {
                     conditions?: components["schemas"]["RuleCondition"][];
                     actions?: components["schemas"]["RuleAction"][];
                     stop_processing?: boolean;
+                    /** @enum {string} */
+                    trigger?: "received" | "reply_received";
+                    unless?: components["schemas"]["RuleCondition"][];
                 };
             };
         };
@@ -11718,6 +12113,208 @@ export interface operations {
                 };
             };
             400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    previewRule: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Mailbox address, e.g. support@example.com (URL-encoded). */
+                mailboxId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** @enum {string} */
+                    match_type?: "all" | "any";
+                    conditions: components["schemas"]["RuleCondition"][];
+                    actions?: components["schemas"]["RuleAction"][];
+                    /** @enum {string} */
+                    trigger?: "received" | "reply_received";
+                    unless?: components["schemas"]["RuleCondition"][];
+                    limit?: number;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RulePreview"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            422: components["responses"]["Unprocessable"];
+        };
+    };
+    testRule: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Mailbox address, e.g. support@example.com (URL-encoded). */
+                mailboxId: string;
+                /** @description Rule id. */
+                ruleId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    email_id: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RuleTest"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    listRuleRuns: {
+        parameters: {
+            query?: {
+                /** @description Default 50. */
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Mailbox address, e.g. support@example.com (URL-encoded). */
+                mailboxId: string;
+                /** @description Rule id. */
+                ruleId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RuleRun"][];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    listForwardAddresses: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Mailbox address, e.g. support@example.com (URL-encoded). */
+                mailboxId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ForwardAddress"][];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    addForwardAddress: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Mailbox address, e.g. support@example.com (URL-encoded). */
+                mailboxId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    address: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ForwardAddressRequest"];
+                };
+            };
+            /** @description Waiting for confirmation */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ForwardAddressRequest"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            422: components["responses"]["Unprocessable"];
+        };
+    };
+    removeForwardAddress: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Mailbox address, e.g. support@example.com (URL-encoded). */
+                mailboxId: string;
+                /** @description Forward address (URL-encoded). */
+                address: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Removed */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
@@ -14601,7 +15198,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description address */
+                /** @description Forward address (URL-encoded). */
                 address: string;
             };
             cookie?: never;
@@ -14657,7 +15254,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description address */
+                /** @description Forward address (URL-encoded). */
                 address: string;
             };
             cookie?: never;
@@ -14694,7 +15291,7 @@ export interface operations {
                     "application/json": {
                         events?: {
                             /** @enum {string} */
-                            type?: "message.received" | "message.sent" | "message.delivery_failed" | "message.bounced" | "message.opened" | "message.clicked" | "deliverability.warning" | "usage.budget_exceeded";
+                            type?: "message.received" | "message.reply_received" | "message.sent" | "message.delivery_failed" | "message.bounced" | "message.opened" | "message.clicked" | "deliverability.warning" | "usage.budget_exceeded";
                             label?: string;
                             hint?: string;
                         }[];
@@ -14709,6 +15306,344 @@ export interface operations {
             };
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
+        };
+    };
+    listAdapters: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Adapter"][];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            503: components["responses"]["ServiceUnavailable"];
+        };
+    };
+    installAdapter: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Adapter type, such as discord. */
+                type: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Adapter"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    removeAdapter: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Adapter type, such as discord. */
+                type: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        removed: string[];
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    listConnections: {
+        parameters: {
+            query?: {
+                adapter?: "discord";
+                /** @description Only connections that cover this mailbox. */
+                mailbox?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Connection"][];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+        };
+    };
+    createConnection: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** @enum {string} */
+                    adapter: "discord";
+                    name: string;
+                    mailboxes: string[] | null;
+                    secret: string;
+                };
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Connection"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            409: components["responses"]["Conflict"];
+            422: components["responses"]["Unprocessable"];
+        };
+    };
+    getConnection: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource id. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Connection"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    deleteConnection: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource id. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    updateConnection: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource id. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    name?: string;
+                    mailboxes?: string[] | null;
+                    secret?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Connection"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            422: components["responses"]["Unprocessable"];
+        };
+    };
+    testConnection: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource id. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        ok: boolean;
+                        status: number | null;
+                        error: string | null;
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    listConnectionDeliveries: {
+        parameters: {
+            query?: {
+                /** @description Default 50. */
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Resource id. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NotifyDelivery"][];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    retryConnectionDelivery: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource id. */
+                id: string;
+                /** @description Notification id, from GET /api/v1/connections/{id}/deliveries. */
+                deliveryId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NotifyDelivery"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    adoptConnection: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource id. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Connection"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
         };
     };
     listWebhooks: {
@@ -14755,7 +15690,7 @@ export interface operations {
                      * @description https only; private and internal hosts are refused.
                      */
                     url: string;
-                    events: ("message.received" | "message.sent" | "message.delivery_failed" | "message.bounced" | "message.opened" | "message.clicked" | "deliverability.warning" | "usage.budget_exceeded")[];
+                    events: ("message.received" | "message.reply_received" | "message.sent" | "message.delivery_failed" | "message.bounced" | "message.opened" | "message.clicked" | "deliverability.warning" | "usage.budget_exceeded")[];
                     /** @description Omit or null for every mailbox (administrators only). */
                     mailboxes?: string[] | null;
                     enabled?: boolean;
@@ -14829,7 +15764,7 @@ export interface operations {
                     name?: string;
                     /** Format: uri */
                     url?: string;
-                    events?: ("message.received" | "message.sent" | "message.delivery_failed" | "message.bounced" | "message.opened" | "message.clicked" | "deliverability.warning" | "usage.budget_exceeded")[];
+                    events?: ("message.received" | "message.reply_received" | "message.sent" | "message.delivery_failed" | "message.bounced" | "message.opened" | "message.clicked" | "deliverability.warning" | "usage.budget_exceeded")[];
                     mailboxes?: string[] | null;
                     enabled?: boolean;
                 };
@@ -14898,7 +15833,7 @@ export interface operations {
                     name?: string;
                     /** Format: uri */
                     url?: string;
-                    events?: ("message.received" | "message.sent" | "message.delivery_failed" | "message.bounced" | "message.opened" | "message.clicked" | "deliverability.warning" | "usage.budget_exceeded")[];
+                    events?: ("message.received" | "message.reply_received" | "message.sent" | "message.delivery_failed" | "message.bounced" | "message.opened" | "message.clicked" | "deliverability.warning" | "usage.budget_exceeded")[];
                     mailboxes?: string[] | null;
                     enabled?: boolean;
                 };
@@ -15407,7 +16342,7 @@ export interface operations {
                             send_mode?: "draft_only" | "approve" | "auto";
                             allowed_recipients?: string[] | null;
                             token_id?: string | null;
-                            scopes?: ("mail:read" | "mail:send" | "mail:send:auto" | "approvals:manage" | "mail:draft" | "mail:organize" | "mailboxes:manage" | "domains:manage" | "webhooks:manage" | "admin")[];
+                            scopes?: ("mail:read" | "mail:send" | "mail:send:auto" | "approvals:manage" | "mail:draft" | "mail:organize" | "mailboxes:manage" | "domains:manage" | "webhooks:manage" | "forwarding:manage" | "admin")[];
                             webhook_id?: string | null;
                             webhook_url?: string | null;
                             created_by?: string | null;
@@ -15477,7 +16412,7 @@ export interface operations {
                             send_mode?: "draft_only" | "approve" | "auto";
                             allowed_recipients?: string[] | null;
                             token_id?: string | null;
-                            scopes?: ("mail:read" | "mail:send" | "mail:send:auto" | "approvals:manage" | "mail:draft" | "mail:organize" | "mailboxes:manage" | "domains:manage" | "webhooks:manage" | "admin")[];
+                            scopes?: ("mail:read" | "mail:send" | "mail:send:auto" | "approvals:manage" | "mail:draft" | "mail:organize" | "mailboxes:manage" | "domains:manage" | "webhooks:manage" | "forwarding:manage" | "admin")[];
                             webhook_id?: string | null;
                             webhook_url?: string | null;
                             created_by?: string | null;
@@ -15494,7 +16429,7 @@ export interface operations {
                             id?: string;
                             /** @description ttk_…, shown once. */
                             secret?: string | null;
-                            scopes?: ("mail:read" | "mail:send" | "mail:send:auto" | "approvals:manage" | "mail:draft" | "mail:organize" | "mailboxes:manage" | "domains:manage" | "webhooks:manage" | "admin")[];
+                            scopes?: ("mail:read" | "mail:send" | "mail:send:auto" | "approvals:manage" | "mail:draft" | "mail:organize" | "mailboxes:manage" | "domains:manage" | "webhooks:manage" | "forwarding:manage" | "admin")[];
                             mailboxes?: string[];
                             expires_at?: number | null;
                         };
@@ -15508,7 +16443,7 @@ export interface operations {
                         webhook?: {
                             id?: string;
                             url?: string;
-                            events?: ("message.received" | "message.sent" | "message.delivery_failed" | "message.bounced" | "message.opened" | "message.clicked" | "deliverability.warning" | "usage.budget_exceeded")[];
+                            events?: ("message.received" | "message.reply_received" | "message.sent" | "message.delivery_failed" | "message.bounced" | "message.opened" | "message.clicked" | "deliverability.warning" | "usage.budget_exceeded")[];
                             /** @description whsec_…, shown once. */
                             secret?: string | null;
                         } | null;
@@ -15534,7 +16469,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description address */
+                /** @description Forward address (URL-encoded). */
                 address: string;
             };
             cookie?: never;
@@ -15557,7 +16492,7 @@ export interface operations {
                             send_mode?: "draft_only" | "approve" | "auto";
                             allowed_recipients?: string[] | null;
                             token_id?: string | null;
-                            scopes?: ("mail:read" | "mail:send" | "mail:send:auto" | "approvals:manage" | "mail:draft" | "mail:organize" | "mailboxes:manage" | "domains:manage" | "webhooks:manage" | "admin")[];
+                            scopes?: ("mail:read" | "mail:send" | "mail:send:auto" | "approvals:manage" | "mail:draft" | "mail:organize" | "mailboxes:manage" | "domains:manage" | "webhooks:manage" | "forwarding:manage" | "admin")[];
                             webhook_id?: string | null;
                             webhook_url?: string | null;
                             created_by?: string | null;
@@ -15581,7 +16516,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description address */
+                /** @description Forward address (URL-encoded). */
                 address: string;
             };
             cookie?: never;
@@ -15620,7 +16555,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description address */
+                /** @description Forward address (URL-encoded). */
                 address: string;
             };
             cookie?: never;
@@ -15649,7 +16584,7 @@ export interface operations {
                             send_mode?: "draft_only" | "approve" | "auto";
                             allowed_recipients?: string[] | null;
                             token_id?: string | null;
-                            scopes?: ("mail:read" | "mail:send" | "mail:send:auto" | "approvals:manage" | "mail:draft" | "mail:organize" | "mailboxes:manage" | "domains:manage" | "webhooks:manage" | "admin")[];
+                            scopes?: ("mail:read" | "mail:send" | "mail:send:auto" | "approvals:manage" | "mail:draft" | "mail:organize" | "mailboxes:manage" | "domains:manage" | "webhooks:manage" | "forwarding:manage" | "admin")[];
                             webhook_id?: string | null;
                             webhook_url?: string | null;
                             created_by?: string | null;
@@ -15698,7 +16633,7 @@ export interface operations {
                 content: {
                     "application/json": {
                         error?: string;
-                        events?: ("message.received" | "message.sent" | "message.delivery_failed" | "message.bounced" | "message.opened" | "message.clicked" | "deliverability.warning" | "usage.budget_exceeded")[];
+                        events?: ("message.received" | "message.reply_received" | "message.sent" | "message.delivery_failed" | "message.bounced" | "message.opened" | "message.clicked" | "deliverability.warning" | "usage.budget_exceeded")[];
                     };
                 };
             };
@@ -15714,7 +16649,7 @@ export interface operations {
                 /** @description Repeatable. Only these mailboxes (must be readable). */
                 mailbox?: string;
                 /** @description Repeatable. Only these event types. */
-                event?: "message.received" | "message.sent" | "message.delivery_failed" | "message.bounced" | "message.opened" | "message.clicked" | "deliverability.warning" | "usage.budget_exceeded";
+                event?: "message.received" | "message.reply_received" | "message.sent" | "message.delivery_failed" | "message.bounced" | "message.opened" | "message.clicked" | "deliverability.warning" | "usage.budget_exceeded";
             };
             header?: never;
             path?: never;

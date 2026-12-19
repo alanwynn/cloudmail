@@ -5,7 +5,7 @@ import { routeAgentRequest } from "agents";
 import { Hono, type Context } from "hono";
 import { createRequestHandler } from "react-router";
 import { app as apiApp, receiveEmail } from "./index";
-import { EmailMCP, MCP_PRINCIPAL_HEADER, encodeMcpPrincipal } from "./mcp";
+import { EmailMCP, MCP_ORIGIN_HEADER, MCP_PRINCIPAL_HEADER, encodeMcpPrincipal } from "./mcp";
 import { dispatchDueSequenceEmails } from "./lib/sequence-dispatch";
 import { DEFAULT_LOOKBACK_MINUTES, reconcileDeliveryEvents } from "./lib/email-reconciler";
 import { handleComplaint, handleHardBounce } from "./lib/suppressions";
@@ -22,6 +22,7 @@ import {
 } from "./lib/unsubscribe-endpoint";
 import { publicProductRoutes } from "./routes/products";
 import { publicPushRoutes } from "./routes/push";
+import { handleForwardConfirmPage, handleForwardConfirmPost } from "./lib/forward-confirm-endpoint";
 import { sendingWebhookRoutes } from "./routes/sending-webhooks";
 import { getZones } from "./lib/zones";
 import { renderPrivacyPage } from "./lib/privacy";
@@ -67,6 +68,7 @@ export { EmailAgent } from "./agent";
 export { EmailMCP } from "./mcp";
 export { AuthDO } from "./auth/store";
 export { WebhookDO } from "./lib/webhooks-do";
+export { ConnectorDO } from "./lib/connector-do";
 export { AssistantDO } from "./lib/assistant-do";
 export { EventsDO } from "./lib/events-do";
 
@@ -214,6 +216,19 @@ app.get("/u/:token", (c) => handleUnsubscribePage(c.req.param("token"), c.env, c
 app.get("/privacy", (c) => renderPrivacyPage(c.env.BUCKET));
 app.post("/u/:token", (c) =>
 	handleUnsubscribePost(c.req.param("token"), c.env, (p) => c.executionCtx.waitUntil(p), c.req.url, c.req.raw),
+);
+
+/**
+ * PUBLIC forward confirmation, for the same reason as `/u/`: the person at
+ * the forward address has no session. GET shows a Confirm button and changes
+ * nothing (link scanners open it); POST, a same-origin form, confirms. The
+ * random token in the path is the credential. See ./lib/forward-confirm-endpoint.ts.
+ */
+app.get("/forward-confirm/:mailbox/:token", (c) =>
+	handleForwardConfirmPage(c.req.param("mailbox"), c.req.param("token"), c.env),
+);
+app.post("/forward-confirm/:mailbox/:token", (c) =>
+	handleForwardConfirmPost(c.req.param("mailbox"), c.req.param("token"), c.env, (p) => c.executionCtx.waitUntil(p)),
 );
 
 /**
@@ -394,6 +409,7 @@ async function serveMcp(c: Context<MailboxContext>) {
 	const encoded = encodeMcpPrincipal(c.var.principal);
 	const headers = new Headers(c.req.raw.headers);
 	headers.set(MCP_PRINCIPAL_HEADER, encoded);
+	headers.set(MCP_ORIGIN_HEADER, new URL(c.req.url).origin);
 	const request = new Request(c.req.raw, { headers });
 
 	// DELETE destroys the session over RPC and never reaches the agent's
