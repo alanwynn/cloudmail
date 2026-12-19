@@ -114,7 +114,7 @@ import { notifyApproval, notifyFollowups, notifyNewMail } from "../lib/push";
 import { emailApprovalNotice } from "../lib/approval-notice";
 import type { ApprovalStatus } from "../../shared/agent-send-policy";
 import { webhookStub } from "../lib/webhooks";
-import { WEBHOOK_EVENT_TYPES, type WebhookEventType } from "../../shared/webhooks";
+import { WEBHOOK_EVENT_TYPES, replyEventId, type WebhookEventType } from "../../shared/webhooks";
 import {
 	ALLOWED_SORT_COLUMNS,
 	type ListFilterOptions,
@@ -3104,6 +3104,22 @@ export class MailboxDO extends DurableObject<Env> {
 		return rules.getRule(this.ctx, ruleId) ? rules.listRuleRuns(this.ctx, ruleId, limit) : null;
 	}
 
+	/** Whether a message about to be stored replies to mail this mailbox sent, from its own threading headers. */
+	#repliesToSent(email: { in_reply_to?: string | null; email_references?: string | null }): boolean {
+		const candidates: string[] = [];
+		if (email.in_reply_to) candidates.push(email.in_reply_to);
+		if (email.email_references) {
+			try {
+				const parsed = JSON.parse(email.email_references);
+				if (Array.isArray(parsed)) candidates.push(...parsed.map(String));
+			} catch {
+				// An older row keeps the header as written: whitespace-separated ids.
+				candidates.push(...email.email_references.split(/\s+/).filter(Boolean));
+			}
+		}
+		return candidates.length > 0 && rulesPreview.isReplyToSent(this.ctx, candidates);
+	}
+
 	/** Whether a message with these ancestor Message-IDs replies to mail this mailbox sent. */
 	async isReplyToSent(candidates: string[]): Promise<boolean> {
 		if (!Array.isArray(candidates)) return false;
@@ -3362,6 +3378,16 @@ export class MailboxDO extends DurableObject<Env> {
 	 * went out inside the cooldown window. Claim and record are one call so two
 	 * messages arriving together cannot both decide they are first.
 	 */
+	/** One template reply per sender per rule per day; see ./rules.ts. */
+	async claimRuleReply(ruleId: string, recipient: string) {
+		return rules.claimRuleReply(this.ctx, ruleId, recipient);
+	}
+
+	/** Give a claim back when the send was refused outright, so a later message can still get the reply. */
+	async releaseRuleReply(ruleId: string, recipient: string) {
+		rules.releaseRuleReply(this.ctx, ruleId, recipient);
+	}
+
 	async claimAutoReply(recipient: string) {
 		return rules.claimAutoReply(this.ctx, recipient);
 	}
@@ -4237,6 +4263,13 @@ export class MailboxDO extends DurableObject<Env> {
 				// This object's own address is authoritative over what the caller said.
 				const mailbox = this.mailboxAddress() ?? inboundEvent.mailbox;
 				writeOutboxRow(this.ctx, email.id, { ...inboundEvent, mailbox }, storedAt);
+				// `message.reply_received` too, when it replies to mail this mailbox
+				// sent. Recorded like the received event whatever the gate says, so
+				// a consumer added later still gets it; only messages with
+				// threading headers pay the one local lookup.
+				if (this.#repliesToSent(email)) {
+					writeOutboxRow(this.ctx, email.id, { ...inboundEvent, mailbox, eventId: replyEventId(inboundEvent.eventId) }, storedAt);
+				}
 				// Nothing listens, so no flush will expire the waiting rows: do it here.
 				if (!eventPending) expireOutbox(this.ctx, storedAt);
 			}
