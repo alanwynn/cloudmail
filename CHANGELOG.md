@@ -24,6 +24,31 @@ features, nothing a customer must do. Major: something a customer must do, or
 a change to what a licence covers.
 -->
 
+## 1.25.0 - 2026-12-19
+
+### Fixed
+
+- **`cloudmail draft update` no longer wipes the draft.** Changing one field,
+  such as `--body` or `--attach`, used to clear the recipients, the subject and
+  the conversation the draft belonged to. The CLI now keeps every field you
+  don't pass.
+- **`--attach` on a draft stores the file.** `draft create --attach` and
+  `draft update --attach` on a draft without attachments used to drop the
+  file. For a draft that already has attachments, the CLI now says to pass
+  `--replace-attachments` with the full set instead of dropping the new one.
+
+### Changed
+
+- **The CLI answers the commands agents guess.** `approval get` and
+  `attachment download` now work (as `approval show` and `attachment get`).
+  A wrong guess such as `cloudmail whoami`, `mail folders`, `config list` or
+  `sending status` names the right command, and `cloudmail update` explains how
+  to install the latest CLI. An unknown flag names the one you probably meant,
+  for example `--text` when `mail reply` gets `--body`.
+- **`--select` warns about a field name no result has**, and lists the fields
+  that are there. Before, `--select id,to` quietly returned ids only.
+- `cloudmail guide` says to keep stderr apart from stdout when parsing JSON.
+
 ## 1.24.0 - 2026-12-15
 
 ### Changed
