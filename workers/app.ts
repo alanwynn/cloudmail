@@ -5,7 +5,7 @@ import { routeAgentRequest } from "agents";
 import { Hono, type Context } from "hono";
 import { createRequestHandler } from "react-router";
 import { app as apiApp, receiveEmail } from "./index";
-import { EmailMCP, MCP_PRINCIPAL_HEADER, encodeMcpPrincipal } from "./mcp";
+import { EmailMCP, MCP_ORIGIN_HEADER, MCP_PRINCIPAL_HEADER, encodeMcpPrincipal } from "./mcp";
 import { dispatchDueSequenceEmails } from "./lib/sequence-dispatch";
 import { DEFAULT_LOOKBACK_MINUTES, reconcileDeliveryEvents } from "./lib/email-reconciler";
 import { handleComplaint, handleHardBounce } from "./lib/suppressions";
@@ -22,6 +22,7 @@ import {
 } from "./lib/unsubscribe-endpoint";
 import { publicProductRoutes } from "./routes/products";
 import { publicPushRoutes } from "./routes/push";
+import { handleForwardConfirmPage, handleForwardConfirmPost } from "./lib/forward-confirm-endpoint";
 import { sendingWebhookRoutes } from "./routes/sending-webhooks";
 import { getZones } from "./lib/zones";
 import { renderPrivacyPage } from "./lib/privacy";
@@ -217,6 +218,19 @@ app.post("/u/:token", (c) =>
 );
 
 /**
+ * PUBLIC forward confirmation, for the same reason as `/u/`: the person at
+ * the forward address has no session. GET shows a Confirm button and changes
+ * nothing (link scanners open it); POST, a same-origin form, confirms. The
+ * random token in the path is the credential. See ./lib/forward-confirm-endpoint.ts.
+ */
+app.get("/forward-confirm/:mailbox/:token", (c) =>
+	handleForwardConfirmPage(c.req.param("mailbox"), c.req.param("token"), c.env),
+);
+app.post("/forward-confirm/:mailbox/:token", (c) =>
+	handleForwardConfirmPost(c.req.param("mailbox"), c.req.param("token"), c.env, (p) => c.executionCtx.waitUntil(p)),
+);
+
+/**
  * PUBLIC product logos, for the unsubscribe page and outgoing templates: the
  * reader of an email has no session. Raster images only, by product id; see
  * `workers/routes/products.ts`.
@@ -394,6 +408,7 @@ async function serveMcp(c: Context<MailboxContext>) {
 	const encoded = encodeMcpPrincipal(c.var.principal);
 	const headers = new Headers(c.req.raw.headers);
 	headers.set(MCP_PRINCIPAL_HEADER, encoded);
+	headers.set(MCP_ORIGIN_HEADER, new URL(c.req.url).origin);
 	const request = new Request(c.req.raw, { headers });
 
 	// DELETE destroys the session over RPC and never reaches the agent's
