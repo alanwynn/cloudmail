@@ -24,6 +24,52 @@ features, nothing a customer must do. Major: something a customer must do, or
 a change to what a licence covers.
 -->
 
+## 1.30.0 - 2026-12-21
+
+### Added
+
+- **Slack, Telegram, Microsoft Teams and ntfy integrations**, beside
+  Discord. An administrator installs each one in Workspace settings →
+  Integrations; then a rule's **Notify** action can post to a Slack channel
+  (incoming webhook), a Telegram chat (your own bot), a Teams channel (a
+  Workflows URL) or a phone through ntfy (ntfy.sh or your own server). Each
+  calls only its own service, and nothing in an email can ping a channel.
+- **Telegram pairing.** Make a Telegram connection with your bot's token,
+  send the bot a message, then pick the chat in the app,
+  `cloudmail connection pair` or MCP `pair_connection`.
+- **Rules on mail you sent.** A rule can now run when a message is sent,
+  bounces, is first opened, or a follow-up reminder comes due with no reply.
+  These rules notify (for example "Bounced: Invoice 42" in Slack). A
+  mailbox does this work only while it has such a rule.
+- **New webhook event `followup.due`** when a follow-up reminder comes due.
+- **Update pull requests explain a Durable Object migration.** When a future
+  release adds one, its update pull request says that the Workers Builds
+  preview check fails for that reason (Cloudflare cannot upload a preview of a
+  migration) and that merging is safe.
+
+### Changed
+
+- In Discord notifications the field that named the mailbox is now called
+  "Mailbox" (it was "To").
+- Replacing a Telegram connection's bot token clears its paired chat: pair
+  the new bot again.
+
+### Before rolling back
+
+- 1.29.x does not know the new rule triggers and would run a "sent",
+  "bounced", "opened" or "follow-up due" rule on every incoming message, and
+  it cannot send to Slack, Telegram, Teams or ntfy connections. Turn off the
+  rules that notify through those, and the event rules, before deploying an
+  older version.
+- Let the Slack, Telegram, Teams and ntfy connections send what they have
+  queued before rolling back. 1.29.x does not send to them. With Discord
+  installed, it fails queued Slack, Teams and ntfy notifications at once;
+  Telegram ones, and all of them without Discord, are retried and fail after
+  3 days. It keeps only a connection's 200 most recent finished
+  notifications. After updating again, failed ones that were kept can be sent
+  with Retry: the app lists the latest 50, and
+  `GET /api/v1/connections/:id/deliveries?limit=200` lists the rest.
+
 ## 1.29.2 - 2026-12-20
 
 ### Changed
