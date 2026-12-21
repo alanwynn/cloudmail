@@ -3160,12 +3160,30 @@ export class MailboxDO extends DurableObject<Env> {
 
 	/**
 	 * The forward in mailbox settings, checked: keeps an address that was set
-	 * before addresses were confirmed (once; `grandfathered` names it so the
-	 * caller sends the one-time notice), then says whether it is confirmed.
+	 * before addresses were confirmed (once), then says whether it is
+	 * confirmed. `grandfathered` names the kept forward when the caller should
+	 * send the one-time notice now: only while it is the active forward
+	 * (`active`, default `address`). The caller reports the outcome with
+	 * settleGrandfatherNotice.
 	 */
-	async checkSettingsForward(address: string | null): Promise<{ verified: boolean; grandfathered: string | null }> {
-		const grandfathered = await forwardAddresses.grandfatherForward(this.ctx, address, Date.now());
-		return { verified: address ? forwardAddresses.isForwardVerified(this.ctx, address) : false, grandfathered };
+	async checkSettingsForward(address: string | null, active?: string | null): Promise<{ verified: boolean; grandfathered: string | null }> {
+		const now = Date.now();
+		await forwardAddresses.grandfatherForward(this.ctx, address, now);
+		const verified = address ? forwardAddresses.isForwardVerified(this.ctx, address) : false;
+		// Named whether it was kept just now or by 1.27.0 (which told nobody).
+		// A failed notice claim must not stop a confirmed forward.
+		let grandfathered: string | null = null;
+		try {
+			grandfathered = await forwardAddresses.claimGrandfatherNotice(this.ctx, active === undefined ? address : active, now);
+		} catch (e) {
+			console.error("forward notice claim failed:", (e as Error).message);
+		}
+		return { verified, grandfathered };
+	}
+
+	/** Whether anyone received the kept-forward notice claimed by checkSettingsForward. */
+	async settleGrandfatherNotice(delivered: boolean): Promise<void> {
+		await forwardAddresses.settleGrandfatherNotice(this.ctx, delivered);
 	}
 
 	// ── Rule jobs (./automation-jobs.ts) ────────────────────────────
