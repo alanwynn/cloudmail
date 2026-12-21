@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/cloudmail-hq/cloudmail/cli/internal/api"
 	"github.com/cloudmail-hq/cloudmail/cli/internal/fail"
 	"github.com/cloudmail-hq/cloudmail/cli/internal/output"
 	"github.com/spf13/cobra"
@@ -295,6 +296,7 @@ var readCommands = map[string]bool{
 	"cloudflare changes":      true,
 	"cloudflare discover":     true,
 	"cloudflare plan":         true,
+	"connection deliveries":   true,
 	"events tail":             true,
 	"mail tabs":               true,
 	"mailbox semantic":        true,
@@ -303,6 +305,9 @@ var readCommands = map[string]bool{
 	"notification devices":    true,
 	"notification prefs":      true,
 	"product resolve":         true,
+	"rule preview":            true,
+	"rule runs":               true,
+	"rule test":               true,
 	"sending health":          true,
 	"sending limits":          true,
 	"sequence person":         true,
@@ -351,6 +356,7 @@ var flagEnums = map[string][]string{
 	"sort":          {"date", "subject", "sender", "recipient", "read", "starred", "priority"},
 	"threaded-mode": {"reply", "forward"},
 	"match":         {"all", "any"},
+	"when":          {"received", "reply_received", "sent", "bounced", "opened", "followup_due"},
 	"wire":          {"anthropic", "openai"},
 	"auth":          {"bearer", "x-api-key", "api-key", "custom", "none"},
 	"fallback":      {"on", "off"},
@@ -369,11 +375,11 @@ func schemaEnums() map[string][]string {
 		"priorities":      {"high", "low", "none"},
 		"bulk_actions": {"read", "unread", "star", "unstar", "delete",
 			"delete_permanently", "restore", "move", "label", "unlabel"},
-		"rule_fields": {"from", "to", "cc", "recipient", "subject", "body", "has_attachment"},
-		"rule_operators": {"contains", "not_contains", "equals", "starts_with",
-			"ends_with", "domain_is", "is_true"},
-		"rule_actions": {"move_to_folder", "apply_label", "mark_read", "star",
-			"trash", "set_priority", "skip_auto_draft"},
+		"rule_fields":         api.RuleFields,
+		"rule_boolean_fields": api.BooleanRuleFields,
+		"rule_operators":      api.RuleOperators,
+		"rule_actions":        api.RuleActions,
+		"rule_triggers":       api.RuleTriggers,
 		"search_flags": {"read", "unread", "starred", "unstarred", "attachment",
 			"muted", "important", "snoozed"},
 		"search_operators": {"from", "to", "cc", "bcc", "subject", "label", "filename",
@@ -387,6 +393,7 @@ func schemaEnums() map[string][]string {
 		"dns_check_statuses":      {"pass", "warn", "fail"},
 		"provision_steps":         {"zone", "routing", "catch_all", "sending", "sending_dns"},
 		"provision_step_statuses": {"ok", "skipped", "warn", "error"},
+		"adapter_types":           api.AdapterTypes,
 	}
 }
 
@@ -436,8 +443,14 @@ stdout is data. stderr is commentary. Nothing else is ever on stdout.
 Format defaults to JSON when stdout is not a terminal, so you normally need no
 flag. Pass --output json to be certain.
 
+Keep the two streams apart when you parse. With 2>&1 the commentary ("2 matches",
+an update warning, the error envelope) lands in the middle of your JSON and the
+parse fails. Read stdout alone (2>/dev/null, or 2>err.txt to keep the error), or
+add --quiet to drop the commentary; a failure's JSON envelope is still printed.
+
 Keep responses small:
-  --select id,subject,sender   only these fields
+  --select id,subject,sender   only these fields (a name no row has is
+                               dropped, with a warning naming the fields there)
   --limit 20                   only this many rows
   --output ndjson              one record per line
 

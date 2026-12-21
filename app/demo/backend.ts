@@ -59,7 +59,7 @@ function base64ToBytes(content: string): Uint8Array {
 /** Paths whose writes reach outside the mailbox: readable, never changed. */
 const PROTECTED = [
 	/^\/api\/auth\//,
-	/^\/api\/v1\/(cloudflare|domains|licence|access|account|webhooks|agent-inboxes|products|branding|groups|sending-health|usage|templates|sequences|suppressions)(\/|$)/,
+	/^\/api\/v1\/(cloudflare|domains|licence|access|account|webhooks|agent-inboxes|products|branding|groups|sending-health|usage|templates|sequences|suppressions|adapters|connections)(\/|$)/,
 	/^\/api\/v1\/ai\/(providers|routing)(\/|$)/,
 	/^\/api\/v1\/push\/(subscriptions|test)$/,
 ];
@@ -476,6 +476,8 @@ export class DemoBackend {
 			list.push(row);
 			return ok(row, 201);
 		}
+		// Trying a rule needs the real rule engine over stored mail.
+		if (key === "rules" && id === "preview") return notFound();
 		if (id === "reorder" && method === "POST") {
 			const ids: string[] = Array.isArray(body.ids) ? body.ids : [];
 			list.sort((x, y) => ids.indexOf(x.id) - ids.indexOf(y.id));

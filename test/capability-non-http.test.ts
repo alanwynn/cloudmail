@@ -129,6 +129,12 @@ const MCP_TOOL_CAPABILITIES = {
 	trash_email: "delete",
 	restore_email: "delete",
 	create_rule: "manageRules",
+	preview_rule: "manageRules",
+	test_rule: "manageRules",
+	list_rule_runs: "manageRules",
+	list_forward_addresses: "manageSettings",
+	add_forward_address: "manageSettings",
+	remove_forward_address: "manageSettings",
 	forward_email: "sendAs|sendOnBehalf",
 	schedule_send: "sendAs|sendOnBehalf",
 	cancel_scheduled: "sendAs|sendOnBehalf",
@@ -285,9 +291,21 @@ describe("MCP tool gating", () => {
 			"bulk_update",
 			"list_webhooks",
 			"test_webhook",
+			// Administrators only (isAdminFor webhooks:manage, no mailbox-limited token).
+			"get_webhook_engine",
 			"list_sequences",
 			"create_template",
 			"update_template",
+			// Integrations gate like webhooks: canManageWebhooks, then canManageEndpoint
+			// for a connection's mailboxes (in connections-service) or an administrator
+			// to install an adapter.
+			"list_adapters",
+			"install_adapter",
+			"list_connections",
+			"create_connection",
+			"test_connection",
+			"pair_connection",
+			"delete_connection",
 		];
 		const ungated = tools
 			.map((t) => t.name)
@@ -300,6 +318,12 @@ describe("MCP tool gating", () => {
 		);
 		expect(source).toMatch(/canManageWebhooks\(who\.principal\)/);
 		expect(source).toMatch(/canManageEndpoint\(who\.principal, endpoint\.mailboxes\)/);
+		for (const name of ["list_adapters", "install_adapter", "list_connections", "create_connection", "test_connection", "pair_connection", "delete_connection"]) {
+			const at = tools.find((t) => t.name === name)!.at;
+			const next = tools.find((t) => t.at > at)?.at ?? source.length;
+			expect(source.slice(at, next), name).toMatch(/if \(!canManageWebhooks\(who\.principal\)\) return mcpError/);
+		}
+		expect(source).toMatch(/if \(!isAdminFor\(who\.principal, "webhooks:manage"\) \|\| who\.principal\.token\?\.mailboxes\) return mcpError\("Only an administrator can install an adapter\."\)/);
 	});
 
 	it("never exposes permanent deletion over MCP", () => {
