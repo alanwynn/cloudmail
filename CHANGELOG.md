@@ -38,10 +38,24 @@ a change to what a licence covers.
   newsletters and mail whose pictures load one by one keep their full
   height as before. A frame is also never taller than 20,000px; a longer
   message scrolls for the rest.
+- **Images in a held message show on the Approvals page.** When an agent's
+  message draws an image it attached (a `cid:` image), the approval page now
+  shows that image instead of a broken one. Images from other sites stay
+  blocked. Pictures in the message no longer appear in the list of attached
+  files.
 - Approvals keep attachment names visible after a decision and when an inline
   image is unavailable. Inline images also resolve when the message uses
   unquoted image sources or spaces around `src` values, including when the
   approval was read from the list across mailboxes.
+
+### Added
+
+- The API returns each held attachment's `disposition` and `content_id`, and
+  `GET /api/v1/mailboxes/:mailbox/approvals/:id/messages/:m/attachments/:a`
+  downloads one while the approval is pending or failed.
+  The CLI command is `cloudmail approval attachment`. The TypeScript and
+  Python SDK source trees also include `approvals.attachment()`; SDK packages
+  are published separately from the app.
 
 ## 1.31.2 - 2026-12-21 [security]
 
