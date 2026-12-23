@@ -63,6 +63,8 @@ a change to what a licence covers.
 
 - An image written with no space before its next attribute
   (`src="cid:logo"alt="Logo"`) keeps its description in the reader.
+- The daily AI limit for labelling now counts an injection check that had to be
+  asked a second time.
 
 ### Changed
 
