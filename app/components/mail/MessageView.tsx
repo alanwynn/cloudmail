@@ -22,6 +22,8 @@ import { useUIStore } from "~/hooks/useUIStore";
 import { useSendWithUndo } from "~/hooks/useSendWithUndo";
 import { MENU_REQUEST_EVENT, type MenuRequest } from "~/hooks/useKeyboardShortcuts";
 import { announce, errorMessage, showToast } from "~/lib/toast";
+import { draftSent, endSending, newestDraft, startSending } from "~/lib/draft-rows";
+import { assertStillDraft, draftReadError, useEditDraft } from "~/hooks/useEditDraft";
 import { CONFIRM_DELETE_FOREVER, confirmAction } from "~/lib/confirm";
 import {
 	loadAttachmentsForSend,
@@ -156,6 +158,7 @@ export default function MessageView({
 	const sendWithUndo = useSendWithUndo();
 
 	const { closePanel, startCompose } = useUIStore();
+	const editDraft = useEditDraft(mailboxId);
 	// The list's rows, in order, for the reader's previous/next arrows. The
 	// same list `j` and `k` walk, so the arrows and the keys always agree.
 	const navigableRows = useUIStore((state) => state.navigableRows);
@@ -874,20 +877,19 @@ export default function MessageView({
 		setTimeout(() => frame.remove(), 1000);
 	};
 
-	const handleEditDraft = (draft: Email) => {
-		if (draft.in_reply_to) {
-			startCompose({
-				mode: "reply",
-				// Matched on row id or Message-ID: a draft that came back from Undo Send
-				// names its parent by Message-ID, and matching only on id opened a reply
-				// composer with no original attached — which then failed to send.
-				originalEmail: findThreadParent(messages, draft.in_reply_to),
-				draftEmail: draft,
-			});
-		} else {
-			startCompose({ mode: "new", draftEmail: draft });
-		}
-	};
+	const handleEditDraft = (copy: Email) =>
+		editDraft(copy.id, (draft) =>
+			draft.in_reply_to
+				? {
+						mode: "reply",
+						// Matched on row id or Message-ID: a draft that came back from Undo Send
+						// names its parent by Message-ID, and matching only on id opened a reply
+						// composer with no original attached — which then failed to send.
+						originalEmail: findThreadParent(messages, draft.in_reply_to),
+						draftEmail: draft,
+					}
+				: { mode: "new", draftEmail: draft },
+		);
 
 	/**
 	 * Discard a draft into Trash rather than destroying it.
@@ -956,21 +958,24 @@ export default function MessageView({
 
 	const handleSendDraft = async (draft: Email) => {
 		if (!currentMailbox) return;
+		const attempt = {};
+		if (!startSending(draft.id, attempt)) {
+			showToast({ kind: "info", message: "This message is already being sent." });
+			return;
+		}
 		setIsSending(true);
 		try {
-			let target = draft;
-			// List rows are a projection: no body, and `attachments` is deliberately
-			// omitted in favour of the `has_attachment` flag. Anything short of the
-			// detail record has to be refetched, or the send goes out missing the
-			// very fields it is made of.
-			if (!target.recipient || !target.subject || !target.attachments) {
-				try {
-					const fresh = (await api.getEmail(mailboxId, target.id)) as Email;
-					if (fresh) target = fresh;
-				} catch {
-					// Fall through with what the list gave us; validation below catches
-					// a genuinely empty draft.
-				}
+			// Read again rather than sent as shown: a list row is a projection (no
+			// body, no attachments), and any copy here can be older than the last
+			// edits, or of a draft that has gone out since.
+			let target: Email;
+			try {
+				target = assertStillDraft(
+					await newestDraft(draft.id, () => api.getEmail(mailboxId, draft.id) as Promise<Email>),
+				);
+			} catch (err) {
+				showToast({ kind: "error", message: draftReadError(err, "Could not send that draft.") });
+				return;
 			}
 
 			const recipients = splitEmailList(target.recipient);
@@ -1083,6 +1088,8 @@ export default function MessageView({
 				supersedesDraftId: target.id,
 			});
 
+			draftSent(target.id, attempt);
+
 			// Same staleness window, and it was always here: this close comes after
 			// several awaits. `folderId === DRAFT` alone would close whatever the user
 			// had selected in the meantime, and would also close the pane when the
@@ -1094,6 +1101,7 @@ export default function MessageView({
 				message: errorMessage(err, "Could not send that draft."),
 			});
 		} finally {
+			endSending(attempt);
 			setIsSending(false);
 		}
 	};
