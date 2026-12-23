@@ -28,6 +28,37 @@ a change to what a licence covers.
 
 ## Unreleased
 
+### Added
+
+- **Open a GitHub issue from an email.** A new integration, GitHub Issues,
+  and a new rule action, "Create ticket" (`create_ticket:<connection-id>`).
+  A new conversation opens one issue in the repository you pick, and each
+  reply to it is added to that issue as a comment. Copies of a group message
+  make one issue, not one per member. If GitHub does not answer clearly
+  whether it made an issue, CloudMail looks for it before trying again. If it
+  has no way to tell, the ticket fails and asks you to look in the repository
+  before you press Retry. An issue's replies stay in the repository it was
+  opened in, even if you point the connection at another one later. After a
+  year with no new mail in a conversation, a later reply opens a new issue.
+  Install it under Settings →
+  Integrations, then connect a repository with a fine-grained access token
+  that can read and write its issues. "Test" only checks the token and the
+  repository; it opens nothing, and it warns when the repository is public
+  or the token cannot set labels.
+- "Create ticket" never acts on automated mail, mailing lists or mail from
+  GitHub, Linear, Jira and Zendesk, whatever the rule's own "Unless"
+  conditions say, so a ticket system's email cannot open a ticket of its own.
+  The action works on rules for received mail and replies, not on rules for
+  sent, bounced or opened mail.
+- `GET /api/v1/connections/{id}/tickets` lists a connection's recent tickets,
+  and `POST /api/v1/connections/{id}/tickets/{ticketId}/retry` tries a failed
+  one again. Also in the app (Recent tickets), the CLI
+  (`cloudmail connection tickets` and `retry-ticket`, `--repo` on
+  `connection create`), the SDKs and the MCP tools `list_connection_tickets`
+  and `retry_ticket`.
+- A Linear adapter is built but not yet enabled. It is turned on once it has been
+  checked against the real service.
+
 ## 1.32.1 - 2026-12-23 [security]
 
 ### Security
