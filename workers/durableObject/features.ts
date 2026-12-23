@@ -1837,6 +1837,31 @@ export interface DeliveryOutcome {
 	 * retries it; the provider's events settle it through the `cm_send` tag.
 	 */
 	unconfirmed?: boolean;
+	/**
+	 * False: only mark it, and don't ask a person about it. For one of many alike
+	 * (bulk mail), and for calendar mail, where an old answer or invitation sent
+	 * again could replace a newer one.
+	 */
+	ask?: boolean;
+}
+
+/**
+ * Put a message whose outcome is not known among those that wait for a person,
+ * unless it is there: a scheduled one is. The mailbox then asks about it, with
+ * "Send again" and "It was sent", whichever way it was sent. Without this only
+ * a small mark in Sent said so, which nobody who had left would see.
+ *
+ * Sent again, it goes without open and click tracking (`track = 0`): whether
+ * this one was to be tracked is not known here any more.
+ */
+function askAboutUnconfirmed(ctx: DurableObjectState, emailId: string, reason: string): void {
+	ctx.storage.sql.exec(
+		`INSERT OR IGNORE INTO scheduled_sends (email_id, send_at, status, attempts, last_error, track)
+		 SELECT id, ?2, 'unconfirmed', 1, ?3, 0 FROM emails WHERE id = ?1 AND delivery_status = 'queued'`,
+		emailId,
+		new Date().toISOString(),
+		reason.slice(0, 500),
+	);
 }
 
 export function recordDelivery(
@@ -1847,18 +1872,19 @@ export function recordDelivery(
 	try {
 		const providerId = outcome.providerMessageId?.trim().replace(/^<|>$/g, "");
 		const ownId = outcome.providerId?.trim() || null;
-		if (providerId) {
+		// Accepted, also when the service gave no id with it (an empty one).
+		if (providerId || (outcome.providerMessageId !== undefined && !outcome.error)) {
 			ctx.storage.sql.exec(
 				// A report can be faster than this answer, and carry the Message-ID the
 				// recipient sees. Resend's answer has none, only its own id, so that
 				// one stays. (The id minted here starts with the row's own.)
 				`UPDATE emails
 				    SET message_id = CASE WHEN provider_message_id = ?3 AND instr(message_id, '@') > 0
-				                           AND ltrim(message_id, '<') NOT LIKE ?2 || '@%' THEN message_id ELSE ?1 END,
+				                           AND ltrim(message_id, '<') NOT LIKE ?2 || '@%' THEN message_id ELSE COALESCE(?1, message_id) END,
 				        delivery_status = 'sent', delivery_error = NULL,
 				        provider_message_id = COALESCE(?3, provider_message_id)
 				  WHERE id = ?2`,
-				providerId,
+				providerId || null,
 				emailId,
 				ownId,
 			);
@@ -1872,7 +1898,7 @@ export function recordDelivery(
 				emailId,
 				type: "sent",
 				source: "send",
-				providerMessageId: ownId ?? providerId,
+				providerMessageId: ownId ?? (providerId || null),
 			});
 			if (ownId) settleFromLedger(ctx, emailId, ownId);
 			return;
@@ -1901,6 +1927,7 @@ export function recordDelivery(
 				errorDetail: outcome.error,
 				metadata: { unconfirmed: true },
 			});
+			if (outcome.ask !== false) askAboutUnconfirmed(ctx, emailId, outcome.error);
 			return;
 		}
 		if (outcome.error) {
@@ -2967,8 +2994,13 @@ async function deliverScheduledEmail(
 	const mailboxId =
 		email.tracking_mailbox_id ??
 		((ctx.id as { name?: string } | undefined)?.name?.toLowerCase() || null);
-	const text = isPlainTextBody(email.body) ? (email.body ?? "") : htmlToEmailText(email.body);
-	const html = mailboxId
+	// A message written as plain text goes out as that alone: as HTML its lines
+	// would run together, and anything in angle brackets would vanish.
+	const plain = isPlainTextBody(email.body);
+	const text = plain ? (email.body ?? "") : htmlToEmailText(email.body);
+	const html = plain
+		? ""
+		: mailboxId
 		? await trackOutgoingHtml({
 				stub: {
 					getTrackingSettings: async () => getTrackingSettings(ctx),
@@ -2998,7 +3030,9 @@ async function deliverScheduledEmail(
 	 */
 	const extraHeaders = buildHeaders(email);
 	const gate = await preSendOrThrow(env, {
-		kind: "transactional",
+		// A sequence step sent again is bulk mail still: not to someone who has
+		// unsubscribed since.
+		kind: extraHeaders?.headers["List-Unsubscribe"] ? "bulk" : "transactional",
 		from: email.sender ?? mailboxId ?? "",
 		mailboxId,
 		to: recipients,
@@ -3016,7 +3050,7 @@ async function deliverScheduledEmail(
 		to: gate.to,
 		from: senderWithDisplayName(email),
 		subject: email.subject ?? "(no subject)",
-		html: html ?? "",
+		...(html ? { html } : {}),
 		// From the body as written, without the tracking.
 		text,
 		...(gate.cc.length > 0 ? { cc: gate.cc } : {}),
@@ -3090,6 +3124,17 @@ function buildHeaders(
 
 	// Already bracketed by whoever wrote it, so it is passed through verbatim.
 	if (rawReferences) headers.References = rawReferences;
+
+	// The unsubscribe pair and the list's name, on mail that went out with them.
+	try {
+		const stored = JSON.parse(email.raw_headers ?? "[]") as { key?: string; value?: string }[];
+		for (const name of ["List-Unsubscribe", "List-Unsubscribe-Post", "List-Id"]) {
+			const value = Array.isArray(stored) ? stored.find((h) => h?.key?.toLowerCase() === name.toLowerCase())?.value : null;
+			if (value) headers[name] = value;
+		}
+	} catch {
+		// No readable headers: none of these.
+	}
 
 	return Object.keys(headers).length > 0 ? { headers } : null;
 }

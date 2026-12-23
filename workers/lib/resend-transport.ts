@@ -29,6 +29,7 @@ import {
 	ProviderSendError,
 	backoffMs,
 	fetchWithTimeout,
+	textInTime,
 	formatAddress,
 	formatAddressList,
 	newSendTag,
@@ -192,14 +193,16 @@ export class ResendTransport implements MailTransport {
 		// error, or "that request is still being worked on". Being told to slow
 		// down is not that. A refusal of a later try says nothing about it.
 		let maybeTaken = false;
+		const endsAt = providerSendDeps.now() + providerSendDeps.totalMs;
 		for (let attempt = 0; ; attempt++) {
 			const retry = async (retryAfterMs: number | null, status: number | null): Promise<void> => {
 				if (status !== 429) maybeTaken = true;
-				if (attempt >= providerSendDeps.maxRetries) {
+				const wait = retryAfterMs !== null && retryAfterMs <= 5000 ? retryAfterMs : backoffMs(attempt);
+				// Another try needs a second at least to be worth it.
+				if (attempt >= providerSendDeps.maxRetries || providerSendDeps.now() + wait + 1000 > endsAt) {
 					if (maybeTaken) throw unconfirmed(status);
 					throw fail("E_RESEND_RATE_LIMITED", "Resend is limiting this account's sending rate. The message was not sent; try again shortly.", status);
 				}
-				const wait = retryAfterMs !== null && retryAfterMs <= 5000 ? retryAfterMs : backoffMs(attempt);
 				await providerSendDeps.sleep(wait);
 			};
 			let res: Response;
@@ -213,7 +216,7 @@ export class ResendTransport implements MailTransport {
 						"idempotency-key": idempotencyKey,
 					},
 					body: payload,
-				});
+				}, Math.min(providerSendDeps.timeoutMs, Math.max(1000, endsAt - providerSendDeps.now())));
 			} catch {
 				// Network error or timeout: the key makes a replay safe.
 				await retry(null, null);
@@ -221,7 +224,7 @@ export class ResendTransport implements MailTransport {
 			}
 			let body: Record<string, unknown> = {};
 			try {
-				const text = await res.text();
+				const text = await textInTime(res, Math.max(1000, endsAt - providerSendDeps.now()));
 				body = text ? (JSON.parse(text) as Record<string, unknown>) : {};
 			} catch {
 				body = {};

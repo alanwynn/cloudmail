@@ -34,12 +34,12 @@
  */
 
 import { sendEmail } from "../email-sender";
-import { classifySendFailure, isUnconfirmedProviderError } from "./provider-send";
+import { classifySendFailure, describeFailedSend, mayHaveBeenSent } from "./provider-send";
 import { Folders } from "../../shared/folders";
-import { bareMessageId } from "../../shared/message-ids";
-import { describeSendError } from "../../shared/send-errors";
-import { getMailboxStub } from "./email-helpers";
+import { storedBody } from "../../shared/plain-text-html";
+import { getMailboxStub, type DeliveryOutcomeInput } from "./email-helpers";
 import { storeAttachments } from "./attachments";
+import { sendWithCopy } from "./send-with-copy";
 import { trackOutgoingHtml, type TrackingStub } from "./tracking-send";
 import { trackingOptOutStore } from "./tracking-opt-outs";
 import { preSend, type SendActor } from "./pre-send";
@@ -96,6 +96,8 @@ export interface ComposedMessage {
 	 * holds) follows the mailbox.
 	 */
 	track?: boolean | null;
+	/** False: an unclear outcome is only marked, nobody is asked (calendar mail). */
+	ask?: boolean;
 }
 
 /** A batch: one approval, several messages (template sends fan out per recipient). */
@@ -221,7 +223,9 @@ type DeliveryStub = TrackingStub & {
 		sendAtIso: string,
 		tracking?: { trackingBaseUrl?: string | null; mailboxId?: string | null; track?: boolean | null },
 	) => Promise<unknown>;
-	recordDelivery: (emailId: string, outcome: { providerMessageId?: string; providerId?: string; error?: string; unconfirmed?: boolean }) => Promise<unknown>;
+	recordDelivery: (emailId: string, outcome: DeliveryOutcomeInput) => Promise<unknown>;
+	deleteEmail: (id: string, options: { permanent?: boolean }) => Promise<{ attachmentKeys?: string[] } | null>;
+	messageSent: (id: string) => Promise<unknown>;
 	markThreadRead: (threadId: string) => Promise<unknown>;
 	checkSendRateLimit: () => Promise<string | null>;
 };
@@ -238,8 +242,7 @@ function joinList(list: string[] | undefined): string | null {
 /**
  * Send (or queue) held messages exactly as composed.
  *
- * The Sent row is written only after the provider accepts, with the provider's
- * id. Messages in a batch go one at a time; on a failure the rest are not
+ * The copy in Sent is stored first; see ./send-with-copy.ts. Messages in a batch go one at a time; on a failure the rest are not
  * attempted, and `sentSoFar` says how many went.
  */
 export async function sendComposed(
@@ -262,11 +265,11 @@ export async function sendComposed(
 			recipient: joinList(m.to) ?? "",
 			cc: joinList(m.cc),
 			bcc: joinList(m.bcc),
-			body: m.html || m.text || "",
+			body: storedBody(m.html, m.text),
 			in_reply_to: m.row.inReplyTo,
 			email_references: m.row.references.length ? JSON.stringify(m.row.references) : null,
 			thread_id: m.row.threadId || emailId,
-			raw_headers: m.row.rawHeaders,
+			raw_headers: withFromHeader(m.row.rawHeaders, m.from),
 		};
 		const raw = await loadAttachments(env.BUCKET, m.attachments).catch((e) => e as Error);
 		if (raw instanceof Error) {
@@ -283,7 +286,7 @@ export async function sendComposed(
 				m.sendAt,
 				{ trackingBaseUrl: m.trackingBaseUrl, mailboxId: mailboxId.toLowerCase(), track: m.track ?? null },
 			);
-			if (m.markThreadRead) await stub.markThreadRead(m.markThreadRead);
+			await markRead(stub, m);
 			results.push({ emailId, providerMessageId: null, scheduled: true });
 			continue;
 		}
@@ -341,83 +344,71 @@ export async function sendComposed(
 		});
 
 		let providerMessageId: string;
-		let ownId: string | undefined;
 		try {
-			({ messageId: providerMessageId, providerMessageId: ownId } = await sendEmail(env, {
-				sendTag: emailId,
-				to: m.to,
-				...(m.cc?.length ? { cc: m.cc } : {}),
-				...(m.bcc?.length ? { bcc: m.bcc } : {}),
-				from: m.from,
-				subject: m.subject,
-				...(outgoingHtml ?? m.html ? { html: outgoingHtml ?? m.html } : {}),
-				...(m.text ? { text: m.text } : {}),
-				...(raw.length
-					? {
-							attachments: raw.map((a) => ({
-								content: a.content,
-								filename: a.filename,
-								type: a.type,
-								disposition: (a.disposition === "inline" ? "inline" : "attachment") as "inline" | "attachment",
-								...(a.contentId ? { contentId: a.contentId } : {}),
-							})),
-						}
-					: {}),
-				...(m.headers && Object.keys(m.headers).length ? { headers: m.headers } : {}),
-			}, gate.clearance));
-		} catch (e) {
-			const kind = classifySendFailure(e);
-			if (kind === "unconfirmed" && isUnconfirmedProviderError(e)) {
-				// SES or Resend may have sent it. Store the Sent row as still in
-				// flight so the provider's events (matched by the `cm_send` tag, which
-				// is this row's id) can settle it, and so the message isn't lost from
-				// Sent if it did go out. Never retried.
-				try {
-					const stored = await storeAttachments(
-						env.BUCKET,
-						emailId,
-						raw.map((a) => ({ ...a, disposition: a.disposition ?? "attachment" })),
-					);
-					await stub.createEmail(
-						Folders.SENT,
-						{ ...rowBase, date: new Date().toISOString(), message_id: null, delivery_status: "queued" },
-						stored,
-					);
-					await stub.recordDelivery(emailId, { error: describeSendError(e), unconfirmed: true });
-				} catch (bookkeeping) {
-					console.error(`held send ${emailId} is unconfirmed and bookkeeping failed:`, (bookkeeping as Error).message);
-				}
-			}
-			return { ok: false, kind, error: describeSendError(e), sentSoFar: results.length };
-		}
-
-		// Accepted. Everything below is bookkeeping and must not turn a sent
-		// message into a failure.
-		try {
-			const stored = await storeAttachments(
-				env.BUCKET,
-				emailId,
-				raw.map((a) => ({ ...a, disposition: a.disposition ?? "attachment" })),
-			);
-			await stub.createEmail(
-				Folders.SENT,
+			({ messageId: providerMessageId } = await sendWithCopy(
+				env,
+				stub,
 				{
-					...rowBase,
-					date: new Date().toISOString(),
-					message_id: bareMessageId(providerMessageId),
-					provider_message_id: ownId ?? null,
-					delivery_status: "sent",
+					row: { ...rowBase, date: new Date().toISOString() },
+					attachments: raw.map((a) => ({ ...a, disposition: a.disposition ?? "attachment" })),
+					ask: batch.messages.length === 1 && m.kind !== "bulk" && m.ask !== false,
 				},
-				stored,
-			);
-			await stub.recordDelivery(emailId, { providerMessageId, ...(ownId ? { providerId: ownId } : {}) });
-			if (m.markThreadRead) await stub.markThreadRead(m.markThreadRead);
+				() =>
+					sendEmail(env, {
+						sendTag: emailId,
+						to: m.to,
+						...(m.cc?.length ? { cc: m.cc } : {}),
+						...(m.bcc?.length ? { bcc: m.bcc } : {}),
+						from: m.from,
+						subject: m.subject,
+						...(outgoingHtml ?? m.html ? { html: outgoingHtml ?? m.html } : {}),
+						...(m.text ? { text: m.text } : {}),
+						...(raw.length
+							? {
+									attachments: raw.map((a) => ({
+										content: a.content,
+										filename: a.filename,
+										type: a.type,
+										disposition: (a.disposition === "inline" ? "inline" : "attachment") as "inline" | "attachment",
+										...(a.contentId ? { contentId: a.contentId } : {}),
+									})),
+								}
+							: {}),
+						...(m.headers && Object.keys(m.headers).length ? { headers: m.headers } : {}),
+					}, gate.clearance),
+			));
 		} catch (e) {
-			console.error(`held send ${emailId} went out but bookkeeping failed:`, (e as Error).message);
+			// Not a send when the provider was never called (a rule, the copy for
+			// Sent could not be stored): that is a refusal, and can be tried again.
+			return { ok: false, kind: mayHaveBeenSent(e) ? "unconfirmed" : "rejected", error: describeFailedSend(e), sentSoFar: results.length };
 		}
+		await markRead(stub, m);
 		results.push({ emailId, providerMessageId, scheduled: false });
 	}
 	return { ok: true, results };
+}
+
+/** Never throws: the message is out or queued, and nothing after that may turn it into a failure. */
+async function markRead(stub: DeliveryStub, m: ComposedMessage): Promise<void> {
+	if (!m.markThreadRead) return;
+	try {
+		await stub.markThreadRead(m.markThreadRead);
+	} catch (e) {
+		console.error("an approved message is out; its conversation could not be marked read:", (e as Error).message);
+	}
+}
+
+/** The stored headers with the sender's name in them, which is read from there when the message is sent again. */
+function withFromHeader(rawHeaders: string | null | undefined, from: string | { email: string; name?: string | null }): string {
+	let headers: { key?: string; value?: string }[] = [];
+	try {
+		const parsed = JSON.parse(rawHeaders || "[]");
+		if (Array.isArray(parsed)) headers = parsed;
+	} catch {
+		// Unreadable: start over with the sender alone.
+	}
+	if (headers.some((h) => h?.key?.toLowerCase() === "from")) return JSON.stringify(headers);
+	return JSON.stringify([{ key: "from", value: typeof from === "string" || !from.name ? (typeof from === "string" ? from : from.email) : `${from.name} <${from.email}>` }, ...headers]);
 }
 
 /** A short plain-text preview of a batch, for lists and the audit log. */

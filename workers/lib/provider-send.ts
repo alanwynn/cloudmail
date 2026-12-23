@@ -165,6 +165,13 @@ export const providerSendDeps = {
 	timeoutMs: 15_000,
 	/** At most this many retries after the first attempt. */
 	maxRetries: 2,
+	/**
+	 * All attempts together. Many sends run after the answer to the browser, and
+	 * Cloudflare ends such work after 30 seconds: what became of the message has
+	 * to be written down before that.
+	 */
+	totalMs: 24_000,
+	now: () => Date.now(),
 };
 
 /** Full-jitter backoff: `random() * min(cap, base * 2^n)` (AWS retry guidance). */
@@ -172,16 +179,32 @@ export function backoffMs(retry: number, baseMs = 1000, capMs = 20_000): number 
 	return Math.floor(providerSendDeps.random() * Math.min(capMs, baseMs * 2 ** retry));
 }
 
-/** `fetch` with an abort after `providerSendDeps.timeoutMs`. Rejects with an AbortError on timeout. */
+/** `fetch` with an abort after `timeoutMs`. Rejects with an AbortError on timeout. */
 export async function fetchWithTimeout(
 	fetchImpl: typeof fetch,
 	input: Request | string,
 	init: RequestInit = {},
+	timeoutMs = providerSendDeps.timeoutMs,
 ): Promise<Response> {
 	const controller = new AbortController();
-	const timer = setTimeout(() => controller.abort(), providerSendDeps.timeoutMs);
+	const timer = setTimeout(() => controller.abort(), timeoutMs);
 	try {
 		return await fetchImpl(input, { ...init, signal: controller.signal });
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+/** A response's text, or a rejection when it doesn't end in time: the abort above covers only its start. */
+export async function textInTime(res: Response, timeoutMs = providerSendDeps.timeoutMs): Promise<string> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	try {
+		return await Promise.race([
+			res.text(),
+			new Promise<never>((_, reject) => {
+				timer = setTimeout(() => reject(new DOMException("The answer did not end in time", "TimeoutError")), timeoutMs);
+			}),
+		]);
 	} finally {
 		clearTimeout(timer);
 	}

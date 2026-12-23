@@ -856,15 +856,15 @@ describe("a repeat of a request finds what became of its message", () => {
 		expect(s.sent).toHaveLength(1);
 	});
 
-	it("stopped, in Drafts or in the bin since: said so, and not sent", async () => {
+	it("stopped, in Drafts or moved elsewhere since: said so, and not sent", async () => {
 		const s = makeStorage();
 		const mailbox = await s.start();
-		for (const id of ["m1", "m2"]) {
+		for (const id of ["m1", "m2", "m3"]) {
 			s.addScheduled(id, START + 10 * MIN);
 			expect(await mailbox.cancelScheduledSend(id)).toMatchObject({ cancelled: true });
 		}
-		s.db.exec(`UPDATE emails SET folder_id = 'trash' WHERE id = 'm2'`);
-		for (const id of ["m1", "m2"]) expect(await mailbox.queuedSend(id)).toMatchObject({ stopped: true });
+		s.db.exec(`UPDATE emails SET folder_id = 'trash' WHERE id = 'm2'; UPDATE emails SET folder_id = 'sent' WHERE id = 'm3'`);
+		for (const id of ["m1", "m2", "m3"]) expect(await mailbox.queuedSend(id)).toMatchObject({ stopped: true });
 		await s.drain();
 		expect(s.sent).toHaveLength(0);
 		expect(await mailbox.queuedSend("never")).toBeNull();
@@ -884,6 +884,39 @@ describe("a repeat of a request finds what became of its message", () => {
 		sql.exec = real;
 		expect(s.folderOf("m1")).toBeNull();
 		expect(await mailbox.queuedSend("m1")).toBeNull();
+	});
+});
+
+describe("a sequence that ended with an unclear step", () => {
+	it("stays stopped: after a restart, after \"It was sent\", and when the delivery history is thinned out", async () => {
+		const s = makeStorage();
+		const mailbox = await s.start();
+		expect(await mailbox.isSequenceStopped("enr-1")).toBe(false);
+		await mailbox.stopSequence("enr-1");
+		s.addScheduled("m1", START, "unconfirmed");
+		s.db.exec(`UPDATE emails SET delivery_status = 'queued', folder_id = 'sent'`);
+		expect(await mailbox.markUnconfirmedSent("m1")).toEqual({ status: "sent" });
+		s.db.exec(`DELETE FROM delivery_events`);
+		const again = await s.start();
+		expect(await again.isSequenceStopped("enr-1")).toBe(true);
+		// Somebody else's, or the same person's new one, is not.
+		expect(await again.isSequenceStopped("enr-2")).toBe(false);
+	});
+});
+
+describe("a message stored before it is sent", () => {
+	it("leaves its conversation's reminder alone until it went out", async () => {
+		const s = makeStorage();
+		const mailbox = await s.start();
+		s.addScheduled("m1", START - MIN, "sent");
+		s.db.exec(`UPDATE emails SET folder_id = 'sent'`);
+		s.db.prepare(`INSERT INTO followups (email_id, thread_id, followup_at, followup_mode, status, duration_seconds, created_at, updated_at) VALUES ('m1', 'm1', ?, 'no_reply', 'pending', 86400, ?, ?)`).run(new Date(START + 60 * MIN).toISOString(), new Date(START).toISOString(), new Date(START).toISOString());
+		const watched = () => s.db.prepare(`SELECT email_id FROM followups`).all();
+		const reply = { id: "m2", subject: "Re: Hi", sender: "ada@example.com", recipient: "grace@example.org", date: new Date(START).toISOString(), body: "<p>Hi</p>", thread_id: "m1", delivery_status: "queued", not_sent_yet: true };
+		await mailbox.createEmail("sent", reply as never, []);
+		expect(watched()).toEqual([{ email_id: "m1" }]);
+		await mailbox.messageSent("m2");
+		expect(watched()).toEqual([{ email_id: "m2" }]);
 	});
 });
 
