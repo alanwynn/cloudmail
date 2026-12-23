@@ -2752,6 +2752,31 @@ export class MailboxDO extends DurableObject<Env> {
 	 * attachments; `scheduled_sends` holds only the delivery state. Undo Send is
 	 * this same mechanism with a short delay.
 	 */
+	/**
+	 * When the message `id` was queued to be sent, and for when; null when there
+	 * is no message by this id. One that was stopped (Undo) is still there, in
+	 * Drafts or wherever it was put since: a repeat of the request must not send
+	 * it after all. One in Scheduled without its entry was never stopped; nothing
+	 * would send it, so it gets its entry back.
+	 */
+	async queuedSend(id: string): Promise<{ sendAt: string; queuedAt: number; stopped?: boolean } | null> {
+		const row = this.ctx.storage.sql
+			.exec(`SELECT send_at, created_at FROM scheduled_sends WHERE email_id = ?`, id)
+			.toArray()[0] as { send_at: string; created_at: string } | undefined;
+		if (row) return { sendAt: row.send_at, queuedAt: Date.parse(`${row.created_at.replace(" ", "T")}Z`) };
+		const email = this.ctx.storage.sql.exec(`SELECT folder_id, date FROM emails WHERE id = ?`, id).toArray()[0] as { folder_id: string; date: string | null } | undefined;
+		if (!email) return null;
+		const at = Date.parse(email.date ?? "") || 0;
+		if (email.folder_id === Folders.SCHEDULED) {
+			const sendAt = new Date(at || Date.now()).toISOString();
+			features.recordScheduledSend(this.ctx, id, sendAt, { trackingBaseUrl: null, mailboxId: this.mailboxAddress(), track: null });
+			await features.scheduleNextAlarm(this.ctx);
+			return { sendAt, queuedAt: Date.now() };
+		}
+		if (email.folder_id === Folders.SENT) return { sendAt: email.date ?? "", queuedAt: at };
+		return { sendAt: "", queuedAt: at, stopped: true };
+	}
+
 	async createScheduledEmail(
 		email: EmailData,
 		attachments: AttachmentData[],
@@ -2764,11 +2789,17 @@ export class MailboxDO extends DurableObject<Env> {
 		tracking?: { trackingBaseUrl?: string | null; mailboxId?: string | null; track?: boolean | null },
 	) {
 		await this.createEmail(Folders.SCHEDULED, { ...email, read: true }, attachments);
-		features.recordScheduledSend(this.ctx, email.id, sendAtIso, {
-			trackingBaseUrl: tracking?.trackingBaseUrl ?? null,
-			mailboxId: tracking?.mailboxId ?? this.mailboxAddress(),
-			track: tracking?.track ?? null,
-		});
+		try {
+			features.recordScheduledSend(this.ctx, email.id, sendAtIso, {
+				trackingBaseUrl: tracking?.trackingBaseUrl ?? null,
+				mailboxId: tracking?.mailboxId ?? this.mailboxAddress(),
+				track: tracking?.track ?? null,
+			});
+		} catch (e) {
+			// Nothing would send it. The caller hears that it was not queued.
+			trash.deleteOrTrash(this.ctx, [email.id], { permanent: true });
+			throw e;
+		}
 		await features.scheduleNextAlarm(this.ctx);
 		return { email_id: email.id, send_at: sendAtIso, status: "pending" };
 	}
@@ -2816,6 +2847,11 @@ export class MailboxDO extends DurableObject<Env> {
 	/** A person says an unconfirmed message did arrive. See features.markUnconfirmedSent. */
 	async markUnconfirmedSent(emailId: string, expectAttempts?: number) {
 		return features.markUnconfirmedSent(this.ctx, emailId, expectAttempts);
+	}
+
+	/** Sends given up on in the last week that nobody has dealt with: what the app's notice lists. */
+	async listFailedSends() {
+		return features.listFailedSends(this.ctx);
 	}
 
 	/** Sends with no clear answer and no verdict since: what the app's notice lists. */
@@ -3132,6 +3168,7 @@ export class MailboxDO extends DurableObject<Env> {
 			// Sends with no clear answer that a person has not dealt with yet; the
 			// app shows a notice while this is above zero. One indexed count.
 			sendsUnconfirmed: features.countUnconfirmedSends(this.ctx),
+			sendsFailed: features.countFailedSends(this.ctx),
 		};
 	}
 
