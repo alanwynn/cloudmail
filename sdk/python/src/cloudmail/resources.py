@@ -696,6 +696,106 @@ class RulesResource(_Base):
         """reorderRules: every rule id, first to last."""
         return self._send("POST", f"{_mb(mailbox)}/rules/reorder", {"ids": list(ids)})
 
+    def preview(self, mailbox: str, *, conditions: Sequence[Any], **fields: Any) -> Json:
+        """previewRule: try a rule on the newest stored mail without saving it."""
+        return self._send("POST", f"{_mb(mailbox)}/rules/preview", _clean({"conditions": list(conditions), **fields}))
+
+    def test(self, mailbox: str, rule_id: str, email_id: str) -> Json:
+        """testRule: why a saved rule does or does not match one stored message."""
+        return self._send("POST", f"{_mb(mailbox)}/rules/{_seg(rule_id)}/test", {"email_id": email_id})
+
+    def runs(self, mailbox: str, rule_id: str, *, limit: Optional[int] = None) -> Json:
+        """listRuleRuns: messages the rule matched lately, newest first."""
+        return self._get(f"{_mb(mailbox)}/rules/{_seg(rule_id)}/runs", **({"limit": limit} if limit is not None else {}))
+
+
+class AdaptersResource(_Base):
+    """Installable integrations, and installing them (administrators)."""
+
+    def list(self) -> Json:
+        """listAdapters."""
+        return self._get("/api/v1/adapters")
+
+    def install(self, adapter_type: str) -> Json:
+        """installAdapter."""
+        return self._send("POST", f"/api/v1/adapters/{_seg(adapter_type)}/install", None)
+
+    def remove(self, adapter_type: str) -> Json:
+        """removeAdapter: also deletes every connection made with it."""
+        return self._send("DELETE", f"/api/v1/adapters/{_seg(adapter_type)}", None)
+
+
+class ConnectionsResource(_Base):
+    """Configured destinations (a Discord channel, say) that rules notify with notify:<id>."""
+
+    def list(self, *, adapter: Optional[str] = None, mailbox: Optional[str] = None) -> Json:
+        """listConnections."""
+        params = {k: v for k, v in {"adapter": adapter, "mailbox": mailbox}.items() if v is not None}
+        return self._get("/api/v1/connections", **params)
+
+    def create(self, *, adapter: str, name: str, mailboxes: Optional[Sequence[str]], secret: str, options: Optional[Mapping[str, Any]] = None) -> Json:
+        """createConnection: secret is the adapter's credential (Discord/Slack: webhook URL; Telegram: bot token; Teams: workflow URL; ntfy: topic URL; GitHub Issues: access token, with options={"repo": "owner/name"})."""
+        body: Dict[str, Any] = {"adapter": adapter, "name": name, "mailboxes": list(mailboxes) if mailboxes is not None else None, "secret": secret}
+        if options:
+            body["options"] = dict(options)
+        return self._send("POST", "/api/v1/connections", body)
+
+    def get(self, connection_id: str) -> Json:
+        """getConnection."""
+        return self._get(f"/api/v1/connections/{_seg(connection_id)}")
+
+    def update(self, connection_id: str, **fields: Any) -> Json:
+        """updateConnection: name, mailboxes (None for all), secret, options (GitHub Issues: {"repo": "owner/name"})."""
+        return self._send("PATCH", f"/api/v1/connections/{_seg(connection_id)}", {k: v for k, v in fields.items()})
+
+    def delete(self, connection_id: str) -> None:
+        """deleteConnection."""
+        self._send("DELETE", f"/api/v1/connections/{_seg(connection_id)}")
+
+    def test(self, connection_id: str) -> Json:
+        """testConnection: send a sample notification now (a ticket connection: check the token and repository; no ticket is opened)."""
+        return self._send("POST", f"/api/v1/connections/{_seg(connection_id)}/test", None)
+
+    def deliveries(self, connection_id: str, *, limit: Optional[int] = None) -> Json:
+        """listConnectionDeliveries."""
+        return self._get(f"/api/v1/connections/{_seg(connection_id)}/deliveries", **({"limit": limit} if limit is not None else {}))
+
+    def retry(self, connection_id: str, delivery_id: str) -> Json:
+        """retryConnectionDelivery."""
+        return self._send("POST", f"/api/v1/connections/{_seg(connection_id)}/deliveries/{_seg(delivery_id)}/retry", None)
+
+    def tickets(self, connection_id: str, *, limit: Optional[int] = None) -> Json:
+        """listConnectionTickets: a ticket connection's recent tickets, newest first."""
+        return self._get(f"/api/v1/connections/{_seg(connection_id)}/tickets", **({"limit": limit} if limit is not None else {}))
+
+    def retry_ticket(self, connection_id: str, ticket_id: str) -> Json:
+        """retryConnectionTicket: try a failed ticket again; it looks for the issue first, unless its last_error says to check the repository by hand."""
+        return self._send("POST", f"/api/v1/connections/{_seg(connection_id)}/tickets/{_seg(ticket_id)}/retry", None)
+
+    def adopt(self, connection_id: str) -> Json:
+        """adoptConnection."""
+        return self._send("POST", f"/api/v1/connections/{_seg(connection_id)}/adopt", None)
+
+    def pair(self, connection_id: str, chat_id: Optional[str] = None) -> Json:
+        """pairConnection: Telegram only. Lists the chats that messaged the bot, or pairs chat_id."""
+        return self._send("POST", f"/api/v1/connections/{_seg(connection_id)}/pair", {"chatId": chat_id} if chat_id else {})
+
+
+class ForwardAddressesResource(_Base):
+    """Addresses a mailbox may forward to. Each confirms from its own inbox first."""
+
+    def list(self, mailbox: str) -> Json:
+        """listForwardAddresses."""
+        return self._get(f"{_mb(mailbox)}/forward-addresses")
+
+    def add(self, mailbox: str, address: str) -> Json:
+        """addForwardAddress: emails a confirmation link. API tokens need the forwarding:manage scope."""
+        return self._send("POST", f"{_mb(mailbox)}/forward-addresses", {"address": address})
+
+    def remove(self, mailbox: str, address: str) -> None:
+        """removeForwardAddress."""
+        self._send("DELETE", f"{_mb(mailbox)}/forward-addresses/{_seg(address)}")
+
 
 class ImportsResource(_Base):
     def list(self, mailbox: str) -> Json:

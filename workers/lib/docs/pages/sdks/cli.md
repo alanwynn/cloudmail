@@ -144,12 +144,13 @@ A held send still exits 0, because the request succeeded, but nothing was sent. 
 }
 ```
 
-Branch on `status`, and do not retry.
+Stderr names the hold and prints `approval_url` on a line of its own, so the terminal makes it clickable. The link opens the held message in its conversation, where the person approves or rejects it (and can edit a single pending message). If the server answers with a path, the CLI puts the configured base URL in front of it. Branch on `status`, and do not retry.
 
 ```bash
 cloudmail approval policy
 cloudmail approval list
 cloudmail approval show <approval-id>
+cloudmail approval attachment <approval-id> 0 0 --output-file ./quote.pdf
 cloudmail approval revise <approval-id> --body-file fixed.html
 cloudmail approval wait <approval-id>
 cloudmail approval approve <approval-id> --revision 2

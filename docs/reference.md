@@ -25,7 +25,7 @@ is a gap in the product rather than a reason to reach for another surface.
 
 - **Frontend:** React 19, React Router v7, Tailwind CSS v4, Zustand, TanStack Query, TipTap, Radix primitives, `lucide-react`
 - **Backend:** Hono, Cloudflare Workers, Durable Objects (SQLite), R2, Email Routing
-- **AI Agent:** Cloudflare Agents SDK (`AIChatAgent`), AI SDK v7, Workers AI (`@cf/moonshotai/kimi-k2.5`), `react-markdown` + `remark-gfm`
+- **AI Agent:** Cloudflare Agents SDK (`AIChatAgent`), AI SDK v7, Workers AI (`@cf/openai/gpt-oss-120b`), `react-markdown` + `remark-gfm`
 - **Auth:** Built-in email + password sign-in (scrypt, TOTP 2FA, API tokens) with per-mailbox authorization; Cloudflare Access as an optional legacy mode. See [Security model](#security-model) and [Authorization](#authorization)
 
 ## Local development
@@ -400,7 +400,7 @@ If you suspect a breach, follow [docs/security/breach-runbook.md](security/breac
 "Remind me if no reply" on sent mail. Pick 1 day, 3 days, 1 week, Auto, a custom time or Off from the bell beside Send. If nobody else writes into the thread by then, the message returns to the Inbox unread with a **Follow up** label, and **Sent → Awaiting reply** lists every reminder by due date.
 
 - **Cancelled by a reply.** Any inbound message in the thread ends the reminder. Out-of-office replies, bounces, list mail and Spam don't count. Replying again yourself restarts the same clock. Dismissing a fired reminder puts the message back where it was.
-- **Auto** runs a small Workers AI yes/no classifier (`@cf/meta/llama-3.1-8b-instruct-fp8`) on your text with quoted history stripped. It sets a 3-day reminder only when the message asks a question or requests an action. If the model fails, no reminder is set.
+- **Auto** runs a small Workers AI yes/no classifier (`@cf/meta/llama-4-scout-17b-16e-instruct`) on your text with quoted history stripped. It sets a 3-day reminder only when the message asks a question or requests an action. If the model fails, no reminder is set.
 - **Per mailbox** (Settings → Follow-up reminders): the default for new messages (off, 3 days or auto), and an optional nudge draft written by the agent when a reminder fires. The draft goes to Drafts and is never sent automatically.
 - **API:** send bodies take `followup: {mode: "off"|"manual"|"auto", delay_seconds?|at?}`. Omit it to use the mailbox default. The routes are `GET /mailboxes/:id/followups`, `POST /emails/:id/followup` and `POST /emails/:id/followup/cancel`. MCP adds `list_awaiting_reply` and `set_followup`. The CLI is `cloudmail followup list|set|cancel`.
 
@@ -426,7 +426,7 @@ There is no Gmail API import yet. The next step is an OAuth import behind an ope
 Every conversation gets a one-line AI summary (at most 120 characters) and 3 bullets, like Gmail's summary card. The message list shows the one-liner in place of the snippet, marked with a sparkle. The reader shows a collapsible "Summary" card at the top with the bullets, which cover the whole thread so far. A message with only 2 real points shows 2; nothing is invented to fill the third. Messages with almost no text (under about 20 characters) get none. A conversation without bullets yet shows a **Summarize** button that generates them on demand, within the daily cap.
 
 - **When:** in the background, a few seconds after mail is received or sent, from a per-mailbox queue drained by the mailbox Durable Object's alarm. A summary is only regenerated when the conversation's message count changes. The newest 200 conversations of an existing mailbox are backfilled once, under the same cap.
-- **Models:** Workers AI through the existing `AI` binding. One call to `@cf/meta/llama-3.1-8b-instruct-fp8` in JSON mode returns `{line, bullets}`. If JSON mode fails, the call is retried once as plain text. Set the optional `SUMMARY_MODEL` var to use another model; pick one that supports JSON mode. Input is cut down first: quoted replies, signatures and markup are stripped, each message is truncated, and the whole thread is capped at about 6,000 characters.
+- **Models:** Workers AI through the existing `AI` binding. One call to `@cf/meta/llama-4-scout-17b-16e-instruct` in JSON mode returns `{line, bullets}`. If JSON mode fails, the call is retried once as plain text. Set the optional `SUMMARY_MODEL` var to use another model; pick one that supports JSON mode. Input is cut down first: quoted replies, signatures and markup are stripped, each message is truncated, and the whole thread is capped at about 6,000 characters.
 - **Safety:** Spam and Trash are never summarised. The prompt-injection scanner runs on exactly the text the summariser would see. If it trips, the stored summary is "Summary unavailable: message contains instructions aimed at AI". Summaries are display text and are rendered as plain text only.
 - **Cost:** one model call per summary (plus the small injection scan), and the per-mailbox daily cap (default 300) counts each one, whether it comes from live mail, the backfill or the Summarize button. Bulk or automated mail (`List-Id`, `List-Unsubscribe`, `Precedence: bulk`, `Auto-Submitted`, `noreply` senders) is summarised by default. Admins can switch it off (`bulkSummaries`; the old `bulkOneLiners` name is still accepted), switch summaries off entirely, and change the cap. These live at Settings → AI assistant, or `GET`/`PUT /api/v1/ai/settings`.
 
@@ -442,7 +442,8 @@ New binding: the `ASSISTANT` Durable Object (`AssistantDO`, migration `v6`). `wr
 
 Off by default. Turn them on per mailbox in **Settings → AI triage**.
 
-- **Auto-labels.** A label with a prompt ("Customer bug reports") is applied to new mail it fits. Presets for founders can be switched on individually: Customers, Billing, Investors, Vendors, Notifications, Newsletters and Cold outreach. One Workers AI JSON-mode call (`@cf/meta/llama-4-scout-17b-16e-instruct`) per message classifies against every active prompt, after the existing injection scanner. The email is passed as fenced, untrusted data, and the model can only pick from your labels.
+- **Auto-labels.** A label with a prompt ("Customer bug reports") is applied to new mail it fits. Presets for founders can be switched on individually: Customers, Billing, Investors, Vendors, Notifications, Newsletters and Cold outreach. One Workers AI JSON-mode call (`@cf/meta/llama-3.3-70b-instruct-fp8-fast`) per message classifies against every active prompt, after the existing injection scanner. The email is passed as fenced, untrusted data, and the model can only pick from your labels.
+- **Labels that move mail.** A label can file its matches in a folder: the Spam preset in Spam, Cold outreach in Sales pitch. An AI label moves a message only when the model says it is sure, and never when the sender is someone the mailbox has written to, is on the allowlist, or is replying in a conversation the mailbox took part in, nor when it comes from the mailbox's own domain and passed sender authentication (your own product's notifications). Those messages get the label and stay where they are. A label applied from headers alone (see below) moves its matches without asking the model.
 - **What runs first.** Rules win: a message a rule labelled is left alone. Spam and Trash are never touched. `List-Id` / `List-Unsubscribe`, `Auto-Submitted`, no-reply senders and known billing senders (Stripe, Paddle and others) are labelled Newsletters, Notifications or Billing from headers alone, with no model call.
 - **When.** New mail is queued and classified by the mailbox alarm, in the same job that refreshes thread summaries. Screened mail isn't summarised until you say Yes.
 - **Cost.** Each message costs 2 AI calls (scan plus classify), counted against a per-mailbox daily cap (default 200, UTC day). Past the cap, mail is still delivered, just not labelled. **Label recent mail** backfills the last 14 days: at most the newest 300 messages, 25 per step, within the same cap.
@@ -471,7 +472,7 @@ Every model call goes through one router, `workers/lib/ai-router.ts`. Each call 
 - **Timeouts.** The classifier, injection scan and triage get 15 s. Summaries get 25 s, embeddings 15 s and Ask 45 s. The agent panel gets an idle timeout between streamed chunks. A timeout counts as a failure: the scanner fails closed, summaries stay queued, and triage leaves the labels off.
 - **Alarm budget.** The post-ingest alarm (triage, push, summaries, semantic indexing) stops starting AI work after about 25 s of wall time and re-arms for whatever is left.
 - **Provider config.** Settings → AI providers writes R2 `ai/providers.json` (schema: `shared/ai-providers.ts`). With no file, or no active provider, behaviour is unchanged.
-- **Always Workers AI.** The injection scanner runs on Workers AI in every configuration. It fails closed, so if it ran on a gateway, an outage there would block every auto-draft.
+- **Injection scanner.** `@cf/cloudflare/clef-2` is a decision model: it answers two fixed questions about the text with a probability each. A text over 60,000 bytes is checked in up to three parts; a longer one counts as not checked. When the model can't be reached, `@cf/meta/llama-4-scout-17b-16e-instruct` stands in with a yes/no prompt, and Settings → System status says so. It finds much less, so MCP sends that follow such a read are held for approval. When the model fails on one text only, that text counts as not checked. Text that nothing could check counts as suspicious.
 - **Circuit breaker** (gateway calls only). After 5 consecutive failures, or one 401/403, the router pauses that provider for 5 minutes, then lets one trial call through. Each isolate keeps its own state. The isolate that opens the breaker also writes `ai/breaker/<provider>.json` to R2, and other isolates check that file at most every 30 s.
 
 ## Workers AI models (the built-in provider)
@@ -482,9 +483,9 @@ The built-in card has one row per role, with its model and a picker fed by Cloud
 - **Task filter.** Embeddings only offers Text Embeddings models; every other role offers Text Generation models. You can also enter a custom `@cf/…` id. **Reset** goes back to the default.
 - **Badges.** Tools (function calling), JSON mode, reasoning, vision, context window and price per million tokens, from the catalogue. Tested values come from **Test**, which sends a text, a JSON-mode and a tool-call request (or one embedding) to that model and records the result.
 - **Checks.** The same rules as gateway picks. Agent chat and auto-draft need function calling. Triage needs JSON mode that is either documented or tested: Cloudflare's catalogue doesn't list JSON mode, so for function-calling models it is only inferred until Test passes. A refused pick says why.
-- **Locked.** The prompt-injection scanner's model is shown but can't be changed.
+- **Prompt-injection scanner.** The default is made for this check. Any other text model you pick is asked with a yes/no prompt, and finds less.
 - **Embeddings.** Only models that return 1024-dimension vectors (the search index's size) are accepted. Even a same-size model maps text differently, so a change needs confirmation. Each mailbox then notices the new model on its next semantic run, queues its old vectors for deletion and re-embeds its indexed mail in the background, under the daily embedding cap. Full-text search keeps working while that runs. A mailbox that hasn't switched yet is searched with full-text only, so a query is never compared with another model's vectors. A temporary Workers AI fallback for a failing gateway never triggers a re-index. Models of another size are refused instead of re-creating the Vectorize index.
-- **Retiring models.** When a role's model is no longer in Cloudflare's catalogue (today `@cf/moonshotai/kimi-k2.5`, the agent model), the row shows "Not in Cloudflare's current catalogue — may be retired" and suggests the nearest newer listed model (`kimi-k2.6`). Nothing switches automatically.
+- **Retiring models.** When a role's model is no longer in Cloudflare's catalogue, the row shows "Not in Cloudflare's current catalogue — may be retired" and suggests the nearest newer listed model. Nothing switches automatically. A retired model fails every call (Workers AI error 5028), so pick a listed one.
 
 The picks are stored additively in `ai/providers.json` as `workersAi.models` and apply wherever a role runs on Workers AI: no active gateway, the embeddings exception, or fallback. Precedence for summaries is: the pick, then the `SUMMARY_MODEL` var, then the default.
 
@@ -495,7 +496,7 @@ CLI:
 ```sh
 cloudmail ai status                         # where AI runs, each role's model, calls this month
 cloudmail ai models list --task text        # or --task embeddings
-cloudmail ai route agent_chat @cf/moonshotai/kimi-k2.6 --provider workers-ai
+cloudmail ai route agent_chat @cf/openai/gpt-oss-120b --provider workers-ai
 cloudmail ai route summary --reset --provider workers-ai
 cloudmail ai route embeddings @cf/baai/bge-large-en-v1.5 --provider workers-ai --confirm-reindex
 ```
@@ -511,7 +512,8 @@ An administrator can send every AI feature to their own Anthropic-compatible or 
 3. **Test** sends one tiny request per check (text, JSON, a tool call, embeddings) and records the result as "tested". You can also set a capability yourself, or add a model id the list doesn't show, such as an Azure deployment name or a Cloudflare AI Gateway id.
 4. **Route.** Pick a model per feature, then turn on **Active**. The page refuses a pick that doesn't meet its feature's needs, and says why: agent chat and auto-draft need tool calling that's tested or set by you, and triage needs JSON. Inferred values don't count.
 
-With a provider active, every AI feature runs on it, the prompt-injection scanner included. The one exception:
+With a provider active, every AI feature runs on it, with two exceptions you can choose:
+- **The prompt-injection check** runs on your gateway's model unless you turn on "Prompt-injection check on Workers AI" (or run `cloudmail ai provider route --injection-check workers-ai`). Workers AI has a model made for this check, and it finds more. The text of messages is then sent to Workers AI to be checked.
 - **Embeddings**, when the gateway has none (Anthropic-wire gateways have no embeddings API). You choose between "Workers AI (stated exception)" and "Semantic search off". An embedding model must return 1024-dimension vectors, the size of the search index.
 
 If a gateway call fails, that feature pauses. Fallback to Workers AI is off unless you turn it on. The Usage tab shows calls and tokens per provider and per role, and a cost when the gateway publishes prices.
@@ -573,7 +575,7 @@ npx wrangler vectorize create-metadata-index cloudmail-semantic --property-name=
 
 ## Mail apps (Exchange ActiveSync)
 
-The iPhone, iPad and Android mail apps connect over Exchange ActiveSync (EAS): mail, calendars and contacts over HTTPS. There is no IMAP or SMTP server: Workers serve HTTP, and EAS is the mail protocol that runs over it. Apple Mail on a Mac, the new Outlook and Thunderbird can't connect.
+The iPhone, iPad and Android mail apps connect over Exchange ActiveSync (EAS): mail, calendars and contacts over HTTPS. Workers serve HTTP, and EAS is the mail protocol that runs over it. Apple Mail on a Mac, Outlook and Thunderbird don't speak it: they read and file mail over IMAP through the optional [IMAP bridge](imap.md), and can't send through cloudmail yet, because there is no SMTP server.
 
 **Connecting.** Each person makes an app password for one mailbox at Settings → Account & security → App passwords. In the mail app, add an Exchange account: the email address is the mailbox, the password is the app password, and the server is this deployment's host (for example `mail.example.com`). Autodiscover answers at `/autodiscover/autodiscover.xml` on the app's own host. Apps that look up `autodiscover.<domain>` first need the server typed in by hand. An administrator can turn app passwords off for everyone with "Allow app passwords" in Settings → Users & invites.
 
@@ -658,6 +660,7 @@ A token can be limited to **scopes** and to specific **mailboxes**. Its effectiv
 | `mailboxes:manage` | mailbox settings, signatures, rules, sender lists, delegates; create or delete mailboxes (admins) |
 | `domains:manage` | domains, DNS verify/provision, catch-all and mailbox aliases, plus the MCP domain tools (administrators only; `admin` also covers it) |
 | `webhooks:manage` | reserved for the webhook API |
+| `forwarding:manage` | add forward addresses, and point mailbox forwarding at a new address. Never implied, not even by full access: give it on purpose. The address still has to confirm |
 | `admin` | administrator routes: access grants, audit log, branding, preferences, migration, user admin |
 
 Tokens created with neither scopes nor mailboxes keep acting with your full authority, as every token did before scopes existed. A token limited to mailboxes but given no scopes holds only the `mail:*` scopes: `admin`, `domains:manage`, `webhooks:manage` and `mailboxes:manage` are never implied and must be listed explicitly. Template and sequence-definition writes from a mailbox-limited token need `admin`, since those are shared by every mailbox. Each token records when and from which IP it was last used. Enforcement is central: scopes are folded into the request's principal, so the REST API, MCP and the agent socket all apply the same intersection. For a bot, you can also invite a dedicated user and grant it only the mailboxes it needs.
@@ -739,7 +742,7 @@ Each mailbox has an **agent send mode** (Mailbox settings → Agent and MCP send
 
 **Behaviour change for API clients.** Before this, a `ttk_` token's `POST /emails` returned `{status: "sent"}`. On a mailbox in `approve` mode (the default) it now returns 202 `pending_approval` unless the token holds `mail:send:auto` and the mailbox is set to `auto`, or every recipient is allowlisted. Integrations that must send unattended need that setup (below).
 
-A per-mailbox **recipient allowlist** (addresses, or a domain for anyone there) lets sends where every recipient is listed go straight out, even in `approve` mode. Sends that follow a read the injection detector flagged are always held, whatever the mode. Suppressions, send caps and the bulk breaker run before the approval rule, so nobody is asked to approve undeliverable mail, and run again when an approved send is released.
+A per-mailbox **recipient allowlist** (addresses, or a domain for anyone there) lets sends where every recipient is listed go straight out, even in `approve` mode. Sends that follow a read the injection check flagged are held for approval, in `auto` mode too. No check catches everything, so keep approval on for mail that agents send. Suppressions, send caps and the bulk breaker run before the approval rule, so nobody is asked to approve undeliverable mail, and run again when an approved send is released.
 
 **What you approve is what is sent.** A hold stores the fully composed message: the quoted reply, the forward with its attachments, the rendered template (one message per recipient) and the verified agent draft. The preview shows those bytes and approving sends them; only open and click tracking is added at send, and the preview says so. Editing (PATCH `/approvals/:id`, or Edit in the app) re-runs the draft check and replaces the stored message. A held sequence enrollment previews the sequence and each step rendered for the person.
 
@@ -756,6 +759,82 @@ A per-mailbox **recipient allowlist** (addresses, or a domain for anyone there) 
 
 Prefer the allowlist when an integration only ever writes to a known set of recipients.
 
+## Rules and forwarding
+
+Rules act on mail as it arrives: where it is filed, how it is flagged, and whether a copy goes elsewhere. They run top to bottom; `stop_processing` ends the pass. They apply to new mail only.
+
+**When.** `trigger` is `received` (any new mail, the default) or `reply_received` (only replies to a message this mailbox sent, found from the message's `In-Reply-To` and `References`). Four more triggers run on mail this mailbox sent: `sent`, `bounced` (once per bounced recipient), `opened` (the first open only) and `followup_due` (a follow-up reminder came due with no reply; it fires for any reminder, usually one set on sent mail). Their conditions look at the sent message (its recipients in `to`, its subject and so on; for a reminder set on received mail, that message, with its sender in `from`), and they can only `notify` ([Integrations](#integrations)); the card says what happened ("Bounced: …") and who it went to. A mailbox reads its delivery ledger for them only while it has such a rule, and a new rule starts from now, not from past mail.
+
+**If.** Conditions are `field · operator · value`, all or any of them (`match_type`). Any `unless` condition that matches skips the rule. Text compares ignore case.
+
+| Field | Operators | Notes |
+|---|---|---|
+| `from`, `to`, `cc`, `recipient`, `delivered_to` | contains, not_contains, equals, not_equals, starts_with, ends_with, matches, domain_is | `delivered_to` is the address that routed the mail here: the group, alias or catch-all. `domain_is .example.com` also matches subdomains |
+| `from_domain`, `from_name`, `subject`, `list_id`, `attachment_name`, `attachment_type` | the text operators | `attachment_type` matches the MIME type or the file extension |
+| `body` | contains, not_contains, equals, not_equals, starts_with, ends_with | The plain-text part (or the HTML), first 32 KB |
+| `header` (with `name`) | exists, and the text operators | First 1 KB of the value |
+| `auth` | equals, not_equals | `pass`, `fail` or `none`, from this deployment's own Authentication-Results |
+| `size` | greater_than, less_than | Bytes, or `500k`, `10mb` |
+| `is_list`, `automated`, `is_reply`, `reply_to_sent`, `has_attachment`, `spam`, `sender_known`, `always` | is_true, is_false | `always` matches every message, so "all new mail" is deliberate |
+
+`matches` takes `*` and `?` wildcards and compares the whole value (each address, for address lists). It is not offered for the body. There are no regular expressions. Limits per mailbox: 100 rules; per rule, 20 conditions, 10 `unless` conditions and 20 actions; 25 body or header conditions across all rules.
+
+**Then.** Filing actions: `move_to_folder`, `archive`, `trash`, `mark_spam`, `apply_label`, `mark_read`, `star`, `set_priority`, `mute_thread`, `skip_auto_draft`. Job actions run after the message is stored:
+
+- `forward` sends it to a **confirmed** forward address of this mailbox (below). It is recorded in the same transaction as the message and retried up to three times (1, 5 and 15 minutes). It is not sent for mail whose sender authentication failed, mail forwarded once already, mail filed as spam or binned, or an address that is a mailbox here.
+- `copy_to_mailbox` delivers a copy into another mailbox here that the rule's author can read. The copy gets that mailbox's own rules and events with `via: "copy"`. It does not copy again, and it never draws a vacation reply.
+- `reply_with_template` sends a saved template (its slug) back to the sender: an acknowledgement such as "We got your message", or a canned answer. Templates can use `{{sender_name}}`, `{{sender_email}}`, `{{subject}}` and `{{mailbox}}`. It follows the vacation reply's rules below, and goes only to an authenticated sender, only for a new conversation (not a reply in a thread the mailbox already has), not for spam, binned or muted mail, not for group or rule copies (each member would answer), and at most once per sender per rule per day. Only the first matching rule's template is sent.
+- `notify` posts a short card (sender, subject, a snippet and a link to the message) through a **connection**: its value is the connection's id, such as `notify:con_…`. See [Integrations](#integrations). It is not sent for mail filed as spam or binned, or mail whose sender authentication failed.
+- `create_ticket` opens an issue through a **ticket connection** (GitHub Issues), one per conversation: its value is the connection's id, such as `create_ticket:con_…`. A reply to a message that already has a ticket is added to it as a comment. It is only for `received` and `reply_received` rules, and is not sent for mail filed as spam or binned, or mail whose sender authentication failed. It never acts on automated mail, mailing-list mail, or mail from `github.com`, `linear.app`, `atlassian.net` and `zendesk.com` (and their subdomains), whatever the rule's own `unless` conditions say, so a ticket system's own email never opens a ticket of its own. The rule's other actions still run on such mail. See [Tickets](#tickets).
+
+**Vacation reply (out of office).** Mailbox settings → Auto-reply, with a start and end date. `audience` decides who gets it: `everyone`, `known` (people this mailbox has written to) or `internal` (people at the deployment's own domains). `internalMessage` replaces the message for senders at your own domains. It is sent once per sender every 4 days, and never to: automated mail (`Auto-Submitted`, `X-Auto*`, `Precedence: bulk|list|junk`), mailing lists, system senders (`MAILER-DAEMON`, `postmaster`, `owner-*`, `*-request`, no-reply addresses), unauthenticated senders, mail where this mailbox was not in To or Cc (a Bcc copy), a bounce (empty envelope sender), or a bulk sender's bounce address (an envelope sender from another organisation than the From address). It goes to the envelope sender (RFC 3834) with `Auto-Submitted: auto-replied`, `X-Auto-Response-Suppress: All`, `Precedence: auto_reply`, `In-Reply-To` and `References`.
+
+One message causes at most 5 jobs and forwards to at most 3 addresses.
+
+**Try before you save.** `POST /api/v1/mailboxes/:id/rules/preview` runs an unsaved rule over the newest 50 stored messages (up to 200) and says which match and what it would do. `POST /rules/:ruleId/test` with `email_id` explains one message condition by condition. `GET /rules/:ruleId/runs` lists what a rule matched lately (the last 200 matches per mailbox are kept). The CLI is `cloudmail rule preview|test|runs`; MCP has `preview_rule`, `test_rule` and `list_rule_runs`.
+
+**Forward addresses.** Mail is forwarded only to addresses that confirmed from their own inbox, as Gmail does. `POST /api/v1/mailboxes/:id/forward-addresses` with `address` emails it a link from the mailbox, valid for 7 days. The page at the link changes nothing until **Confirm** is pressed, so link scanners cannot confirm. The mailbox's people (administrators, the owner account, and everyone granted the mailbox) are told by email and push when an address is added and when it confirms. With an API token, adding an address, or pointing mailbox forwarding at a new one, needs the `forwarding:manage` scope. Mailbox forwarding (`forwarding.email` in settings) uses the same list: saving a new address returns `forwarding_address` with `status: "pending"`, and nothing is forwarded until it confirms. A forward that was set before confirmation existed keeps working (`source: "grandfathered"`), and the mailbox's people get a one-time email naming it while it is the active forward. If nobody could be emailed or pushed, it is tried again 6 hours later, up to 5 times. `GET` lists the addresses; `DELETE /forward-addresses/:address` removes one. The CLI is `cloudmail forward-address list|add|remove`; MCP has `list_forward_addresses`, `add_forward_address` and `remove_forward_address`.
+
+## Integrations
+
+Integrations send to services other than email. Each kind is an **adapter**, and none costs anything until a rule uses it: a deployment that installs nothing does no extra work per message. Five post messages (`kind: "notify"`): Discord, Slack, Telegram, Microsoft Teams and ntfy. One opens tickets (`kind: "ticket"`): GitHub Issues. A Linear adapter is built but not yet enabled.
+
+**Install.** An administrator installs an adapter once: Workspace settings → Integrations, `POST /api/v1/adapters/:type/install`, `cloudmail adapter install discord`, or MCP `install_adapter`. `GET /api/v1/adapters` lists what is offered and installed. `DELETE /api/v1/adapters/:type` removes it and every connection made with it.
+
+**Connect.** A **connection** is one destination, such as a Discord channel. `POST /api/v1/connections` takes `adapter`, `name`, `mailboxes` (or `null` for every mailbox) and `secret`, the adapter's credential:
+
+| Adapter | Credential | Where it comes from |
+|---|---|---|
+| Discord | Channel webhook URL (`discord.com/api/webhooks/…`) | Server settings → Integrations → Webhooks |
+| Slack | Incoming webhook URL (`hooks.slack.com/services/…`) | A Slack app with Incoming Webhooks turned on, added to one channel |
+| Telegram | Bot token | @BotFather's `/newbot`; then pair a chat (below) |
+| Microsoft Teams | Workflows URL (on `logic.azure.com` or `powerplatform.com`) | The channel's Workflows → "Post to a channel when a webhook request is received". The old Office 365 connector webhooks were retired in May 2026. A workflow belongs to the person who made it |
+| GitHub Issues | A fine-grained access token (`github_pat_…`) with Issues: read and write on one repository, plus `options.repo` (`owner/name`) | GitHub → Settings → Developer settings → Fine-grained tokens |
+| ntfy | Topic URL, such as `https://ntfy.sh/a-long-random-name` | ntfy.sh or your own server (any public https host). For a protected topic add ntfy's `?auth=` parameter. The public ntfy.sh limits anonymous messages per sending IP, and Cloudflare Workers share their outgoing IPs, so it can answer 429 ("daily message quota reached"): use an ntfy.sh access token in `?auth=`, which counts against your own account, or your own ntfy server |
+
+Each adapter calls only its own service's hosts (for ntfy, the host in its topic URL), checked again before every request. Sender-written text never pings anyone: Discord's `allowed_mentions` is empty, Slack's `<!channel>` is escaped, Telegram gets plain text, and Teams' card text is escaped.
+
+**Telegram pairing.** A Telegram connection sends nothing until a chat is paired. Send any message to the bot (or add it to a group), then `POST /api/v1/connections/:id/pair` lists the chats that wrote to it lately (Telegram's `getUpdates`), and the same call with `chatId` pairs one (a chat that never wrote to the bot is refused; if you already know a chat id, `options.chatId` on create or update sets it directly). Use a bot made for CloudMail: pairing reads the newest 50 updates and drops older ones, and a bot with a webhook set cannot be read this way. Replacing the bot token clears the paired chat. The CLI is `cloudmail connection pair <id>`; MCP has `pair_connection`.
+
+The credential is encrypted at rest with the same key as AI provider keys (from `AUTH_SECRET`, or a key the deployment stores) and is never returned; the API shows its last four characters. Who may manage a connection is the same as for a webhook endpoint covering those mailboxes (see [Webhooks](#webhooks)). A deployment has at most 50 connections.
+
+**Use.** A rule action `notify` with the connection's id sends a card for each matching message, only while the connection covers that message's mailbox (checked when it is sent). Delivery is queued per connection and sent 20 at a time. A failed send is retried on the webhook schedule (1 minute, 5 minutes, 30 minutes, then hours apart), sooner or later if the service asks (`retry_after`), and given up after 3 days. If the service says the credential is gone (401, 403 or 404), or the saved credential can no longer be opened (the deployment's key changed), the connection is paused with the reason and its notifications wait; replacing the credential (`PATCH /api/v1/connections/:id` with `secret`) sends them, if they are under 3 days old. A connection whose creator no longer has settings access to its mailboxes is paused the same way, and an administrator can take it over with `POST /api/v1/connections/:id/adopt`.
+
+`POST /api/v1/connections/:id/test` sends a sample card now (Telegram: once a chat is paired; GitHub Issues: only checks that the token can reach the repository, and opens nothing; it warns when the repository is public, since tickets copy email text into it, and when the token's account cannot set labels). `GET /api/v1/connections/:id/deliveries` lists recent deliveries for the mailboxes it covers now (`limit`, default 50, up to the 200 kept), and `POST /api/v1/connections/:id/deliveries/:deliveryId/retry` sends a failed one again. The CLI is `cloudmail connection list|create|show|update|delete|test|pair|deliveries|retry|tickets|retry-ticket|adopt`; MCP has `list_adapters`, `install_adapter`, `list_connections`, `create_connection`, `test_connection`, `pair_connection`, `list_connection_tickets`, `retry_ticket` and `delete_connection`.
+
+### Tickets
+
+A rule's `create_ticket` action hands each matching message to a ticket connection (GitHub Issues), which keeps its own queue like any other connection.
+
+- **One conversation, one ticket.** A new message opens an issue. A message whose `In-Reply-To` or `References` names one the connection already has, for the same delivered-to address, is added to that issue as a comment. Copies of a group message (one per member mailbox) share their Message-ID, so they make one issue. The same message sent to two different addresses makes one issue for each.
+- **Conversations are remembered for a year.** The link between a conversation and its issue is kept for 365 days after the last message in it. A reply that comes later opens a new issue, where the connection points then.
+- **Replies wait for their ticket.** A reply that arrives while its issue is still being opened waits, up to an hour, instead of opening a second one. If the issue opens later, the reply is still added.
+- **No duplicates.** Each GitHub issue carries a label `cm-…` and the same marker in its last line. If a request to open it fails in a way that leaves it unclear whether GitHub made the issue (a timeout, a dropped connection, a 5xx), the connection first lists the repository's issues with that label, and only opens a new one when there is none. If that check fails too, it waits and tries again later; it never opens an issue on a guess. If GitHub refuses to let the token search at all, the ticket stops as failed, with a note to look in the repository before pressing Retry. GitHub keeps labels on a new issue only when the token's account can push to the repository (or triage it). Without that the label is dropped and no check can find the issue, so after an unclear answer the ticket stops as failed, with a note to look in the repository before pressing Retry; that Retry then opens the issue. A reply is added at least once: after GitHub confirms a comment, it is never sent again. If the confirmation is lost (a timeout, a 5xx), the reply is sent again, so the issue can then show it twice.
+- **What it sends.** The title is the subject. The body says who wrote and when, the text they wrote (quoted history left out, up to 20,000 characters) and a link to the message in CloudMail. An `@` in the email is broken up so it mentions nobody on GitHub.
+- **Errors.** A refused token, or a repository that is gone (401, 403 or 404), pauses the connection; changing the token or the repository (`PATCH` with `options.repo`) lifts the pause. A rate limit makes the connection wait as long as GitHub asks.
+
+`GET /api/v1/connections/:id/tickets` lists recent tickets for the mailboxes the connection covers now (`limit`, default 50, up to 200): `state` (`pending`, `creating`, `searching`, `linked` or `failed`), `remoteKey` (such as `#12`), `url`, `lastError` and how many replies were added. `POST /api/v1/connections/:id/tickets/:ticketId/retry` tries a failed one again (checking first for an issue it may already have made), or, for an open one, sends its failed replies again. The CLI is `cloudmail connection tickets <id>` and `cloudmail connection retry-ticket <id> <ticket-id>`; MCP has `list_connection_tickets` and `retry_ticket`.
+
 ## Webhooks
 
 Webhooks let a SaaS backend or an agent react to mail without polling. Add an endpoint at **Settings → Webhooks**, with `cloudmail webhook create`, or through the API, and the app POSTs a signed JSON event to it.
@@ -763,17 +842,19 @@ Webhooks let a SaaS backend or an agent react to mail without polling. Add an en
 | Event | Fires when |
 | --- | --- |
 | `message.received` | Inbound mail was stored in a mailbox. Mail filed to Spam is included with `data.spam: true`; mail from blocked senders is not sent. The event is recorded in the same write as the message, so a stored message always gets its event, even if the Worker stops straight after. |
+| `message.reply_received` | A received message replies to one this mailbox sent (its `In-Reply-To` or `References` names it). Sent as well as `message.received`, with id `evt_reply_<32 hex>`. |
 | `message.sent` | Email Service accepted an outgoing message. |
 | `message.delivery_failed` | The send threw, the recipient was suppressed, or the provider reported a failure. |
 | `message.bounced` | A permanent bounce arrived, from a DSN or the delivery reconciler. |
 | `message.opened` | The tracking pixel was loaded. |
 | `message.clicked` | A tracked link was followed (`data.detail.url` names it). |
+| `followup.due` | A follow-up reminder came due with no reply (`data` is the message the reminder was on, usually sent mail; `data.detail.recipient` who it went to). Sent once when the reminder fires, id `evt_followup_<email id>_<due time digits>`. Unlike other events it is handed over once and not retried if that hand-off fails (the reminder itself is already back in the inbox). |
 | `deliverability.warning` | A sending domain's 7-day spam complaint rate crossed 0.1%, or its bulk sending was paused at 0.3%. Sent once per rise. `data` is `{domain, level, spam_rate, complaints, delivered, window_days, bulk_paused, reason, source}` instead of a message summary. |
 | `usage.budget_exceeded` | The projected monthly Workers AI or Email Service cost passed the budget set in **Analytics → Usage**. Checked hourly, sent once per month per kind. `data` is `{kind, month, projected_usd, threshold_usd, used, unit}`. |
 
 Each endpoint has a name, an `https://` URL, the events it wants, and either every mailbox or a list. Private, loopback, link-local and internal hosts are refused, and redirects are not followed.
 
-**Groups and aliases.** An endpoint's mailbox list may name a group or alias address, such as `support@`. For `message.received` it then matches mail sent to that address, whichever member mailboxes store a copy. Every member copy of one group message carries the same event `id`, and each endpoint gets it once. The payload says where the mail was addressed: `delivered_to` (the group, alias or catch-all address) and `via` (`direct`, `alias`, `group` or `catch_all`). An endpoint that names member mailboxes still matches each member copy it covers, but is sent the event once.
+**Groups and aliases.** An endpoint's mailbox list may name a group or alias address, such as `support@`. For `message.received` it then matches mail sent to that address, whichever member mailboxes store a copy. Every member copy of one group message carries the same event `id`, and each endpoint gets it once. The payload says where the mail was addressed: `delivered_to` (the group, alias or catch-all address) and `via` (`direct`, `alias`, `group`, `catch_all`, or `copy` for a copy a rule delivered from another mailbox). An endpoint that names member mailboxes still matches each member copy it covers, but is sent the event once.
 
 **Payload.** The body never includes the message itself, only a summary:
 
@@ -807,6 +888,8 @@ const ok = crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expected))
 ```
 
 Settings → Webhooks shows the same check in Node and Go.
+
+**Each endpoint's own queue.** Since 1.31.0 every endpoint is sent from its own queue (a Durable Object), so a slow or failing receiver delays only itself. After an update, endpoints move one at a time, about every 15 seconds. Ids, URLs, secrets, payloads, signatures, event ids and the retry schedule are the same. Deliveries queued before an endpoint moved still go out from the shared queue, and its delivery log shows both. A delivery from an endpoint's own queue has a longer id (`whd_<endpoint>_<uuid>`). If an endpoint's queue cannot be reached for 15 minutes, its waiting events are sent from the shared queue instead and it stays there for an hour. In that rare case an event can arrive twice under two delivery ids, so drop repeats by the event `id`. Administrators see the state with `GET /api/v1/webhooks/engine` (or `cloudmail webhook engine`): the target, how many endpoints are on each engine, and deliveries still waiting on each. `PUT /api/v1/webhooks/engine` with `{"target": "legacy"}` (`cloudmail webhook engine --set legacy`) moves every endpoint back to the shared queue at once; their own queues still send what they already have. Do that, and wait until `pending.shard` is 0, before deploying a version older than 1.31.0, which cannot read the endpoints' own queues.
 
 **Delivery and retries.** Answer with any 2xx within 10 seconds. Delivery is at least once: a receiver that handled a request but answered late gets it again, so drop repeats by `X-Cloudmail-Delivery` or the event `id`.
 
@@ -904,6 +987,8 @@ Access mode is used when `AUTH_MODE=access`, or when `AUTH_MODE` is unset and bo
 1. Enable [one-click Cloudflare Access](https://developers.cloudflare.com/changelog/post/2025-10-03-one-click-access-for-workers/) on the Worker under **Settings → Domains & Routes**. The modal shows `POLICY_AUD` and `TEAM_DOMAIN`; set both as Worker secrets. `TEAM_DOMAIN` may be the team URL or the full `.../cdn-cgi/access/certs` URL.
 2. **If you use open/click tracking**, add a second, path-scoped Access application for `<your-host>/t` with a single **Bypass — Everyone** policy. Access sits in front of the Worker, so without it the recipient's pixel and link requests get a login redirect. Nothing under `/t` is trusted without a valid HMAC token (see `shared/tracking-token.ts`); `curl -s -o /dev/null -w '%{http_code}' https://<your-host>/t/o/garbage` should reach the Worker rather than return a `302`.
 3. Add the same **Bypass — Everyone** application for `<your-host>/img`, the remote-image proxy. Images load from the sandboxed message frame, which sends no cookies, so without the bypass every allowed image fails. Each `/img` URL carries an expiring HMAC signature the Worker issues only inside an authenticated read.
+4. Add the same **Bypass — Everyone** application for `<your-host>/held`, the inline images of a message waiting for approval. They load from the same sandboxed frame, so without the bypass they fail too. Each `/held` URL carries an expiring HMAC signature the Worker issues only inside an authenticated read of that approval, and it stops working once the message is sent or rejected.
+5. **If you forward mail**, add the same **Bypass — Everyone** application for `<your-host>/forward-confirm`. The person at a new forward address opens its confirmation link without signing in. The random token in the link is the only credential, and the page changes nothing until its Confirm button is pressed.
 
 In Access mode, while `ADMIN_EMAILS` is unset every caller who passes the Access policy is an administrator of every mailbox, which is how this app originally shipped (`GET /api/v1/me` reports `enforced: false`). Setting `ADMIN_EMAILS` turns per-mailbox enforcement on as described in [Authorization](#authorization). If `ADMIN_EMAILS` is set but nothing parses out of it, enforcement stays **off** and the Worker logs an error on every request, so a malformed value cannot silently switch authorization on while matching nobody.
 

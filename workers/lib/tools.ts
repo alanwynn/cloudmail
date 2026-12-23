@@ -74,6 +74,7 @@ import type { ComposedDraft } from "./held-send";
 import { neutraliseAgentHtml } from "../../shared/agent-output";
 import { UNSUBSCRIBE_PLACEHOLDER } from "../../shared/list-unsubscribe";
 import { trackOutgoingHtml, trackingBaseUrl, type TrackingStub } from "./tracking-send";
+import { approvalBase, approvalPath, approvalUrl } from "./approval-link";
 import { trackingOptOutStore } from "./tracking-opt-outs";
 import { engagementSummary, type EngagementFields } from "../../shared/engagement";
 import { canMoveInto, Folders } from "../../shared/folders";
@@ -105,6 +106,9 @@ import {
 	type EmailTemplate,
 } from "./templates";
 import type { RuleInput } from "../durableObject/rules";
+import { validateAction, validateCondition, validateTriggerActions } from "../../shared/rules";
+import { adapterListed, adapterNotListedProblem, connectionActionKindProblem } from "../../shared/adapters";
+import { webhookStub } from "./webhooks";
 import { productTemplateVariables } from "./products";
 import type { MailboxCapability } from "./capabilities";
 import type { ApprovalRecord } from "../durableObject/approvals";
@@ -2512,8 +2516,53 @@ export async function toolListRules(env: Env, mailboxId: string) {
 	return { rules: await stub.getRules() };
 }
 
-export async function toolCreateRule(env: Env, mailboxId: string, input: RuleInput) {
+/**
+ * A rule's forward and copy targets must be allowed now, as on the HTTP route
+ * (`ruleTargetProblem` in ../index.ts): a confirmed forward address of this
+ * mailbox, and another mailbox here the caller can read. Without a caller to
+ * check, copies are refused.
+ */
+export async function ruleTargetError(
+	env: Env,
+	mailboxId: string,
+	actions: readonly { type: string; value?: string }[],
+	canRead: ((mailbox: string) => boolean) | null,
+): Promise<string | null> {
+	const stub = getMailboxStub(env, mailboxId) as unknown as { isForwardVerified(a: string): Promise<boolean> };
+	for (const action of actions) {
+		const target = (action.value ?? "").trim().toLowerCase();
+		if (action.type === "forward" && !(await stub.isForwardVerified(target))) {
+			return `${target} is not a confirmed forward address of this mailbox. Add it with add_forward_address; it must confirm from its own inbox first.`;
+		}
+		if (action.type === "reply_with_template" && !(await env.BUCKET.head(`templates/${target}.json`))) {
+			return `There is no template "${target}". Create it first.`;
+		}
+		if (action.type === "notify" || action.type === "create_ticket") {
+			const connection = await webhookStub(env)?.getConnection(target).catch(() => null);
+			if (!connection || (connection.mailboxes !== null && !connection.mailboxes.includes(mailboxId))) {
+				return `${target} is not a connection that covers this mailbox. See list_connections.`;
+			}
+			const kindProblem = connectionActionKindProblem(action.type, connection.adapter);
+			if (kindProblem) return kindProblem;
+			if (!adapterListed(connection.adapter, env)) return adapterNotListedProblem(connection.adapter);
+		}
+		if (action.type === "copy_to_mailbox") {
+			const exists = target !== mailboxId && (await env.BUCKET.head(`mailboxes/${target}.json`)) !== null;
+			if (!exists || !canRead || !canRead(target)) return `${target} is not another mailbox here that you can read.`;
+		}
+	}
+	return null;
+}
+
+export async function toolCreateRule(
+	env: Env,
+	mailboxId: string,
+	input: RuleInput,
+	canRead: ((mailbox: string) => boolean) | null = null,
+) {
 	const stub = getMailboxStub(env, mailboxId);
+	const targetError = await ruleTargetError(env, mailboxId, input.actions, canRead);
+	if (targetError) return { error: targetError };
 	try {
 		return { status: "created", rule: await stub.createRule(input) };
 	} catch (e) {
@@ -2523,6 +2572,58 @@ export async function toolCreateRule(env: Env, mailboxId: string, input: RuleInp
 		}
 		throw e;
 	}
+}
+
+export async function toolPreviewRule(
+	env: Env,
+	mailboxId: string,
+	input: Pick<RuleInput, "conditions" | "actions" | "match_type" | "trigger" | "unless"> & { limit?: number },
+	canRead: ((mailbox: string) => boolean) | null = null,
+): Promise<object> {
+	for (const condition of [...input.conditions, ...(input.unless ?? [])]) {
+		const problem = validateCondition(condition);
+		if (problem) return { error: problem };
+	}
+	for (const action of input.actions ?? []) {
+		const problem = validateAction(action);
+		if (problem) return { error: problem };
+	}
+	const pairing = validateTriggerActions(input.trigger ?? "received", input.actions ?? []);
+	if (pairing) return { error: pairing };
+	const targetError = await ruleTargetError(env, mailboxId, input.actions ?? [], canRead);
+	if (targetError) return { error: targetError };
+	const stub = getMailboxStub(env, mailboxId) as unknown as { previewRule(rule: unknown, limit?: number): Promise<object> };
+	return stub.previewRule(
+		{
+			id: "preview",
+			name: "Preview",
+			enabled: true,
+			sort_order: 0,
+			match_type: input.match_type ?? "all",
+			conditions: input.conditions,
+			actions: input.actions ?? [],
+			stop_processing: false,
+			trigger: input.trigger ?? "received",
+			unless: input.unless ?? [],
+		},
+		input.limit,
+	);
+}
+
+export async function toolTestRule(env: Env, mailboxId: string, ruleId: string, emailId: string) {
+	const stub = getMailboxStub(env, mailboxId) as unknown as { testRule(r: string, e: string): Promise<object | null> };
+	return (await stub.testRule(ruleId, emailId)) ?? { error: "Rule or message not found" };
+}
+
+export async function toolListRuleRuns(env: Env, mailboxId: string, ruleId: string, limit?: number) {
+	const stub = getMailboxStub(env, mailboxId) as unknown as { listRuleRuns(r: string, l?: number): Promise<unknown> };
+	const runs = await stub.listRuleRuns(ruleId, limit);
+	return runs ? { runs } : { error: "Rule not found" };
+}
+
+export async function toolListForwardAddresses(env: Env, mailboxId: string) {
+	const stub = getMailboxStub(env, mailboxId) as unknown as { listForwardAddresses(): Promise<unknown> };
+	return { forward_addresses: await stub.listForwardAddresses() };
 }
 
 // ── Signatures ─────────────────────────────────────────────────────
@@ -2636,7 +2737,7 @@ export async function toolMailboxSummary(
  */
 export function pendingSendView(
 	a: ApprovalRecord,
-	options: { yours: boolean; includeBody?: boolean; maxChars?: number; now?: number },
+	options: { yours: boolean; includeBody?: boolean; maxChars?: number; now?: number; approvalUrl?: string },
 ): Record<string, unknown> {
 	const now = options.now ?? Date.now();
 	const payload = a.payload as { batch?: HeldBatch; enrollment?: HeldEnrollment };
@@ -2657,6 +2758,8 @@ export function pendingSendView(
 		created_at: new Date(a.createdAt).toISOString(),
 		decided_at: a.decidedAt ? new Date(a.decidedAt).toISOString() : null,
 		expires_at: new Date(a.expiresAt).toISOString(),
+		// The link that opens it in its conversation, for the user to decide.
+		...(options.approvalUrl ? { approval_url: options.approvalUrl } : {}),
 	};
 	// A rejection stores the reviewer's note in `error`; a failure, the provider's reason.
 	if (a.status === "rejected") {
@@ -2712,6 +2815,8 @@ export async function toolListPendingSends(
 		isYours: (a: ApprovalRecord) => boolean;
 		limit: number;
 		page: number;
+		/** The session's origin, the fallback for each `approval_url`; see `approvalUrl`. */
+		origin?: string | null;
 	},
 ) {
 	const stub = getMailboxStub(env, mailboxId) as unknown as ApprovalStub;
@@ -2719,8 +2824,10 @@ export async function toolListPendingSends(
 	const views = rows.map((a) => ({ a, yours: params.isYours(a) })).filter((r) => !params.onlyYours || r.yours);
 	const start = (params.page - 1) * params.limit;
 	const slice = views.slice(start, start + params.limit);
+	// One origin lookup per page, not one per row.
+	const base = slice.length > 0 ? await approvalBase(env, params.origin) : "";
 	return {
-		pending_sends: slice.map(({ a, yours }) => pendingSendView(a, { yours })),
+		pending_sends: slice.map(({ a, yours }) => pendingSendView(a, { yours, approvalUrl: `${base}${approvalPath(mailboxId, a.id)}` })),
 		page: params.page,
 		next_page: start + params.limit < views.length ? params.page + 1 : null,
 		...(rows.length >= PENDING_SEND_SCAN ? { note: `Only the newest ${PENDING_SEND_SCAN} held sends are searched.` } : {}),
@@ -2731,12 +2838,17 @@ export async function toolGetPendingSend(
 	env: Env,
 	mailboxId: string,
 	approvalId: string,
-	params: { isYours: (a: ApprovalRecord) => boolean; maxChars?: number },
+	params: { isYours: (a: ApprovalRecord) => boolean; maxChars?: number; origin?: string | null },
 ) {
 	const stub = getMailboxStub(env, mailboxId) as unknown as ApprovalStub;
 	const row = await stub.getSendApproval(approvalId);
 	if (!row) return { error: `No held send "${approvalId}" in ${mailboxId}. Use list_pending_sends.` };
-	return pendingSendView(row, { yours: params.isYours(row), includeBody: true, maxChars: params.maxChars });
+	return pendingSendView(row, {
+		yours: params.isYours(row),
+		includeBody: true,
+		maxChars: params.maxChars,
+		approvalUrl: await approvalUrl(env, mailboxId, row.id, params.origin),
+	});
 }
 
 // ── Sequences ──────────────────────────────────────────────────────
