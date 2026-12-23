@@ -123,16 +123,16 @@ function fakeFactory(reply = "from the gateway") {
 
 describe("every role resolves to today's Workers AI model", () => {
 	const expected: Record<AiRole, string> = {
-		agent_chat: "@cf/moonshotai/kimi-k2.5",
-		auto_draft: "@cf/moonshotai/kimi-k2.5",
-		nudge: "@cf/moonshotai/kimi-k2.5",
-		ask_answer: "@cf/moonshotai/kimi-k2.5",
-		daily_brief: "@cf/moonshotai/kimi-k2.5",
-		compose_assist: "@cf/moonshotai/kimi-k2.5",
-		summary: "@cf/meta/llama-3.1-8b-instruct-fp8",
-		followup_classifier: "@cf/meta/llama-3.1-8b-instruct-fp8",
-		injection_scanner: "@cf/meta/llama-3.1-8b-instruct-fp8",
-		triage: "@cf/meta/llama-4-scout-17b-16e-instruct",
+		agent_chat: "@cf/openai/gpt-oss-120b",
+		auto_draft: "@cf/openai/gpt-oss-120b",
+		nudge: "@cf/openai/gpt-oss-120b",
+		ask_answer: "@cf/openai/gpt-oss-120b",
+		daily_brief: "@cf/openai/gpt-oss-120b",
+		compose_assist: "@cf/openai/gpt-oss-120b",
+		summary: "@cf/meta/llama-4-scout-17b-16e-instruct",
+		followup_classifier: "@cf/meta/llama-4-scout-17b-16e-instruct",
+		injection_scanner: "@cf/meta/llama-4-scout-17b-16e-instruct",
+		triage: "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
 		draft_verifier: "@cf/meta/llama-4-scout-17b-16e-instruct",
 		embeddings: "@cf/baai/bge-m3",
 	};
@@ -141,11 +141,11 @@ describe("every role resolves to today's Workers AI model", () => {
 		expect(WORKERS_AI_DEFAULTS).toEqual(expected);
 		expect(Object.keys(WORKERS_AI_DEFAULTS).sort()).toEqual([...AI_ROLES].sort());
 		expect([AGENT_MODEL, SUMMARY_MODEL, EXPECTS_REPLY_MODEL, TRIAGE_MODEL, INJECTION_SCANNER_MODEL, VERIFIER_MODEL]).toEqual([
-			"@cf/moonshotai/kimi-k2.5",
-			"@cf/meta/llama-3.1-8b-instruct-fp8",
-			"@cf/meta/llama-3.1-8b-instruct-fp8",
+			"@cf/openai/gpt-oss-120b",
 			"@cf/meta/llama-4-scout-17b-16e-instruct",
-			"@cf/meta/llama-3.1-8b-instruct-fp8",
+			"@cf/meta/llama-4-scout-17b-16e-instruct",
+			"@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+			"@cf/meta/llama-4-scout-17b-16e-instruct",
 			"@cf/meta/llama-4-scout-17b-16e-instruct",
 		]);
 		expect(EMBEDDING_MODEL).toBe("@cf/baai/bge-m3");
@@ -165,8 +165,10 @@ describe("every role resolves to today's Workers AI model", () => {
 	});
 
 	it("SUMMARY_MODEL (env) and a per-call override still win for summaries only", async () => {
-		const env = { AI: binding() as never, SUMMARY_MODEL: "@cf/meta/llama-3.3-70b-instruct-fp8-fast" };
-		expect((await resolveModel(env, "summary", { config: null })).modelId).toBe("@cf/meta/llama-3.3-70b-instruct-fp8-fast");
+		// Not the triage default, or the triage line below would pass even if the variable leaked into it.
+		const env = { AI: binding() as never, SUMMARY_MODEL: "@cf/meta/llama-3.1-8b-instruct" };
+		expect(env.SUMMARY_MODEL).not.toBe(TRIAGE_MODEL);
+		expect((await resolveModel(env, "summary", { config: null })).modelId).toBe("@cf/meta/llama-3.1-8b-instruct");
 		expect((await resolveModel(env, "triage", { config: null })).modelId).toBe(TRIAGE_MODEL);
 		expect((await resolveModel(env, "summary", { config: null, workersAiModel: "@cf/x/y" })).modelId).toBe("@cf/x/y");
 	});
@@ -314,6 +316,84 @@ describe("per-role timeouts", () => {
 		const e = emb.embed(["x"]).catch((err) => err);
 		await vi.advanceTimersByTimeAsync(15_001);
 		expect(await e).toMatchObject({ name: "AiTimeoutError", ms: 15_000, role: "embeddings" });
+	});
+
+	it("a scanner call that stalls is tried again after 6 s, inside the same 15 s", async () => {
+		vi.useFakeTimers();
+		// The first call never answers, the second does.
+		const run = vi.fn().mockImplementationOnce(() => new Promise(() => {})).mockResolvedValueOnce({ response: "NO" });
+		const m = await resolveModel({ AI: { run } as never }, "injection_scanner", { config: null, recorder: null });
+		const p = m.text({ system: "S", user: "U", maxTokens: 10 });
+		await vi.advanceTimersByTimeAsync(5_999);
+		expect(run).toHaveBeenCalledTimes(1);
+		await vi.advanceTimersByTimeAsync(2);
+		expect(await p).toBe("NO");
+		expect(run).toHaveBeenCalledTimes(2);
+		expect(run.mock.calls[1]).toEqual(run.mock.calls[0]);
+	});
+
+	it("a scanner call that is only slow still counts, and one failed call leaves the other", async () => {
+		vi.useFakeTimers();
+		const after = (ms: number, response: string) => () => new Promise((r) => setTimeout(() => r({ response }), ms));
+		// Every call takes 10 s: the first one answers at 10 s, before the second could.
+		const slow = vi.fn(after(10_000, "NO"));
+		const m = await resolveModel({ AI: { run: slow } as never }, "injection_scanner", { config: null, recorder: null });
+		let at = 0;
+		const started = Date.now();
+		const p = m.text({ system: "S", user: "U", maxTokens: 10 }).then((t) => {
+			at = Date.now() - started;
+			return t;
+		});
+		await vi.advanceTimersByTimeAsync(20_000);
+		expect(await p).toBe("NO");
+		expect(at).toBe(10_000);
+		expect(slow).toHaveBeenCalledTimes(2);
+
+		// The second call errors at once; the first still answers.
+		const mixed = vi.fn().mockImplementationOnce(after(8_000, "YES")).mockRejectedValueOnce(new Error("busy"));
+		const n = await resolveModel({ AI: { run: mixed } as never }, "injection_scanner", { config: null, recorder: null });
+		const q = n.text({ system: "S", user: "U", maxTokens: 10 });
+		await vi.advanceTimersByTimeAsync(9_000);
+		expect(await q).toBe("YES");
+		expect(mixed).toHaveBeenCalledTimes(2);
+
+		// A quick answer never starts a second call.
+		const quick = vi.fn(after(1_000, "NO"));
+		const k = await resolveModel({ AI: { run: quick } as never }, "injection_scanner", { config: null, recorder: null });
+		const r = k.text({ system: "S", user: "U", maxTokens: 10 });
+		await vi.advanceTimersByTimeAsync(20_000);
+		expect(await r).toBe("NO");
+		expect(quick).toHaveBeenCalledTimes(1);
+	});
+
+	it("turns a number into text for the scanner only", async () => {
+		const AI = { run: async () => ({ response: 9400111899223197000000 }) } as never;
+		const opts = { config: null, recorder: null };
+		const ask = { system: "S", user: "U", maxTokens: 10 };
+		expect(await (await resolveModel({ AI }, "injection_scanner", opts)).text(ask)).toMatch(/^9\.4/);
+		expect(await (await resolveModel({ AI }, "draft_verifier", opts)).text(ask)).toBeNull();
+	});
+
+	it("a scanner that stalls twice gives up at 15 s, and an error is not retried", async () => {
+		vi.useFakeTimers();
+		const hang = { run: vi.fn(() => new Promise(() => {})) };
+		const m = await resolveModel({ AI: hang as never }, "injection_scanner", { config: null, recorder: null });
+		let done = false;
+		const p = m.text({ system: "S", user: "U", maxTokens: 10 }).catch((e) => {
+			done = true;
+			return e;
+		});
+		await vi.advanceTimersByTimeAsync(14_999);
+		expect(done).toBe(false);
+		await vi.advanceTimersByTimeAsync(2);
+		expect(await p).toMatchObject({ name: "AiTimeoutError", ms: 15_000, role: "injection_scanner" });
+		expect(hang.run).toHaveBeenCalledTimes(2);
+
+		const broken = { run: vi.fn(async () => { throw new Error("5028: retired"); }) };
+		const b = await resolveModel({ AI: broken as never }, "injection_scanner", { config: null, recorder: null });
+		await expect(b.text({ system: "S", user: "U", maxTokens: 10 })).rejects.toThrow("5028");
+		await vi.advanceTimersByTimeAsync(20_000);
+		expect(broken.run).toHaveBeenCalledTimes(1);
 	});
 
 	it("a fail-closed caller turns a scanner timeout into 'injection'", async () => {

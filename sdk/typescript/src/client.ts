@@ -24,6 +24,9 @@ import {
 	ContactsResource,
 	FoldersResource,
 	ImportsResource,
+	ForwardAddressesResource,
+	AdaptersResource,
+	ConnectionsResource,
 	LabelsResource,
 	LicenceResource,
 	MetaResource,
@@ -444,6 +447,23 @@ class WebhooksResource extends Resource {
 	adopt(id: string) {
 		return this.call("adoptWebhook", { params: { id } });
 	}
+
+	/**
+	 * Administrators: how webhooks are sent. `target` is `shard` (each
+	 * endpoint its own queue, the default) or `legacy` (the shared queue);
+	 * `pending` and `handingOver` show what is still on its way.
+	 */
+	engine() {
+		return this.call("getWebhookEngine");
+	}
+
+	/**
+	 * Administrators: `legacy` moves every endpoint back to the shared queue
+	 * at once (the roll back); `shard` lets them move to their own queues again.
+	 */
+	setEngine(target: "shard" | "legacy") {
+		return this.call("setWebhookEngine", { body: { target } });
+	}
 }
 
 export type ApprovalStatus = "pending" | "sending" | "sent" | "sent_unconfirmed" | "rejected" | "failed" | "all";
@@ -550,6 +570,18 @@ class ApprovalsResource extends Resource {
 	}
 
 	/**
+	 * Download attachment `attachment` of held message `message` (positions from
+	 * 0, in `messages` and its `attachments`): an unread `Response`. 404 once
+	 * the approval is sent or rejected.
+	 */
+	attachment(mailbox: string, id: string, message: number, attachment: number, opts: { disposition?: "inline" | "attachment" } = {}) {
+		return this.download("getHeldAttachment", {
+			params: { mailboxId: mailbox, id, m: String(message), a: String(attachment) },
+			query: { disposition: opts.disposition },
+		});
+	}
+
+	/**
 	 * Held sends across every mailbox the caller can read (up to 50), newest
 	 * first. Each item names its `mailbox` and `approval_url`.
 	 */
@@ -649,6 +681,9 @@ export class Cloudmail {
 	readonly scheduledSends: ScheduledSendsResource;
 	readonly senders: SendersResource;
 	readonly rules: RulesResource;
+	readonly forwardAddresses: ForwardAddressesResource;
+	readonly adapters: AdaptersResource;
+	readonly connections: ConnectionsResource;
 	readonly imports: ImportsResource;
 	readonly delegates: DelegatesResource;
 	readonly audit: AuditResource;
@@ -699,6 +734,9 @@ export class Cloudmail {
 		this.scheduledSends = new ScheduledSendsResource(http);
 		this.senders = new SendersResource(http);
 		this.rules = new RulesResource(http);
+		this.forwardAddresses = new ForwardAddressesResource(http);
+		this.adapters = new AdaptersResource(http);
+		this.connections = new ConnectionsResource(http);
 		this.imports = new ImportsResource(http);
 		this.delegates = new DelegatesResource(http);
 		this.audit = new AuditResource(http);

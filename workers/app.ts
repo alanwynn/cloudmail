@@ -5,7 +5,7 @@ import { routeAgentRequest } from "agents";
 import { Hono, type Context } from "hono";
 import { createRequestHandler } from "react-router";
 import { app as apiApp, receiveEmail } from "./index";
-import { EmailMCP, MCP_PRINCIPAL_HEADER, encodeMcpPrincipal } from "./mcp";
+import { EmailMCP, MCP_ORIGIN_HEADER, MCP_PRINCIPAL_HEADER, encodeMcpPrincipal } from "./mcp";
 import { dispatchDueSequenceEmails } from "./lib/sequence-dispatch";
 import { DEFAULT_LOOKBACK_MINUTES, reconcileDeliveryEvents } from "./lib/email-reconciler";
 import { handleComplaint, handleHardBounce } from "./lib/suppressions";
@@ -22,6 +22,7 @@ import {
 } from "./lib/unsubscribe-endpoint";
 import { publicProductRoutes } from "./routes/products";
 import { publicPushRoutes } from "./routes/push";
+import { handleForwardConfirmPage, handleForwardConfirmPost } from "./lib/forward-confirm-endpoint";
 import { sendingWebhookRoutes } from "./routes/sending-webhooks";
 import { getZones } from "./lib/zones";
 import { renderPrivacyPage } from "./lib/privacy";
@@ -37,11 +38,14 @@ import { createEasRoutes } from "./routes/eas";
 import { createDavRoutes } from "./routes/dav";
 import { createImapBridgeRoutes } from "./routes/imap-bridge";
 import { tokenCreateIdempotency } from "./lib/idempotency";
+import { withPlainAddress } from "./lib/request-address";
 import { withSecurityHeaders } from "./lib/security-headers";
 import { recordDeploymentOrigin } from "./lib/deployment-origin";
 import { licenceGate } from "./lib/licence-gate";
 import { maybePingDeployment, maybeRefreshLicence } from "./lib/licence";
 import { handleImageProxy } from "./lib/image-proxy";
+import { handleHeldImage } from "./routes/held-image";
+import { handleInlinePart } from "./routes/inline-part";
 import { rateLimitGuard } from "./lib/rate-limit";
 import { resolvePrincipal } from "./lib/mailbox";
 import { serverTiming, timedMiddleware } from "./lib/server-timing";
@@ -67,6 +71,7 @@ export { EmailAgent } from "./agent";
 export { EmailMCP } from "./mcp";
 export { AuthDO } from "./auth/store";
 export { WebhookDO } from "./lib/webhooks-do";
+export { ConnectorDO } from "./lib/connector-do";
 export { AssistantDO } from "./lib/assistant-do";
 export { EventsDO } from "./lib/events-do";
 
@@ -217,6 +222,19 @@ app.post("/u/:token", (c) =>
 );
 
 /**
+ * PUBLIC forward confirmation, for the same reason as `/u/`: the person at
+ * the forward address has no session. GET shows a Confirm button and changes
+ * nothing (link scanners open it); POST, a same-origin form, confirms. The
+ * random token in the path is the credential. See ./lib/forward-confirm-endpoint.ts.
+ */
+app.get("/forward-confirm/:mailbox/:token", (c) =>
+	handleForwardConfirmPage(c.req.param("mailbox"), c.req.param("token"), c.env),
+);
+app.post("/forward-confirm/:mailbox/:token", (c) =>
+	handleForwardConfirmPost(c.req.param("mailbox"), c.req.param("token"), c.env, (p) => c.executionCtx.waitUntil(p)),
+);
+
+/**
  * PUBLIC product logos, for the unsubscribe page and outgoing templates: the
  * reader of an email has no session. Raster images only, by product id; see
  * `workers/routes/products.ts`.
@@ -276,6 +294,19 @@ app.get("/img/:sig", (c) => {
 		ownDomains: getZones(c.env).map((z) => z.domain.toLowerCase()),
 	});
 });
+
+/**
+ * A held message's attachment, for the sandboxed frame on the Approvals page.
+ * Signed like `/img/`, for the same reason: the frame sends no session cookie.
+ * See ./routes/held-image.ts.
+ */
+app.get("/held/:mailbox/:approval/:m/:a", (c) => handleHeldImage(c as never));
+
+/**
+ * An inline (`cid:`) image of a stored message, for the reader's sandboxed
+ * frame. Signed like the two above. See ./routes/inline-part.ts.
+ */
+app.get("/img/part/:mailbox/:email/:attachment", (c) => handleInlinePart(c as never));
 
 /**
  * Authentication: establish who is calling.
@@ -394,6 +425,7 @@ async function serveMcp(c: Context<MailboxContext>) {
 	const encoded = encodeMcpPrincipal(c.var.principal);
 	const headers = new Headers(c.req.raw.headers);
 	headers.set(MCP_PRINCIPAL_HEADER, encoded);
+	headers.set(MCP_ORIGIN_HEADER, new URL(c.req.url).origin);
 	const request = new Request(c.req.raw, { headers });
 
 	// DELETE destroys the session over RPC and never reaches the agent's
@@ -524,7 +556,8 @@ app.all("*", (c) => {
 
 // Export the Hono app as the default export with email and cron handlers
 export default {
-	fetch: app.fetch,
+	// Every request, before any middleware: see ./lib/request-address.ts.
+	fetch: withPlainAddress<Env, ExecutionContext>((request, env, ctx) => app.fetch(request, env, ctx)),
 	/**
 	 * Cron tick. Dispatches sequence steps that have come due.
 	 *

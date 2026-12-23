@@ -400,6 +400,19 @@ export interface ClassifyMessage {
 	text: string;
 }
 
+/**
+ * Said whenever a label moves mail, because a wrong pick there hides a real
+ * message. Without it a small model files sign-in codes, invoice notices and
+ * the mailbox's own product notifications as spam (measured on real mail,
+ * December 2026: 25 of 87 ordinary messages on Llama 4 Scout).
+ *
+ * It names spam and cold outreach, not "labels that move mail": the model is
+ * not told which labels have a folder, and a person's own moving label
+ * ("Receipts" filed in Finance) is meant for exactly the mail listed here.
+ */
+export const EXPECTED_MAIL_RULE =
+	"Spam and cold outreach labels are only for unwanted mail from a stranger: filing a wanted message under them hides it from the user. Mail the user expects is neither spam nor cold outreach: mail from a service the user has an account with (sign-in links and codes, security and login alerts, invoices and receipts, policy and pricing notices, product updates), and automated notifications from the user's own product or systems (sign-ups, payments, alerts, reports, test messages). Other labels still apply to that mail when they fit.";
+
 /** Stable short keys for labels in the prompt, so a label name cannot be spoofed. */
 export function labelKey(index: number): string {
 	return `L${index + 1}`;
@@ -423,6 +436,8 @@ export function buildClassifyRequest(input: {
 }): {
 	system: string;
 	user: string;
+	/** The sender's part of `user`, without the fence: what the injection check reads. */
+	untrusted: string;
 	schema: Record<string, unknown>;
 	keys: Map<string, string>;
 } {
@@ -448,6 +463,7 @@ export function buildClassifyRequest(input: {
 			? `Pick the labels that clearly apply, at most ${MAX_LABELS_PER_MESSAGE}, or none. Labels:\n${labelLines.join("\n")}`
 			: "There are no labels to apply; return an empty labels array.",
 		examples.length > 0 ? `Past corrections from the user (follow them for similar mail):\n${examples.join("\n")}` : "",
+		labels.some((l) => l.moveToFolder) ? EXPECTED_MAIL_RULE : "",
 		labels.some((l) => l.moveToFolder)
 			? "Also say how sure you are that the labels you picked are right (label_confidence: high, medium, low). Say high only when the email clearly fits, never for mail that could be from a real customer, partner or someone the user knows."
 			: "",
@@ -464,11 +480,8 @@ export function buildClassifyRequest(input: {
 	const fromLine = input.message.fromName
 		? `${input.message.fromName} <${input.message.from}>`
 		: input.message.from;
-	const user = fenceUntrusted(
-		"EMAIL",
-		`From: ${fromLine}\nSubject: ${input.message.subject}\n\n${body}`,
-		input.nonce,
-	);
+	const untrusted = `From: ${fromLine}\nSubject: ${input.message.subject}\n\n${body}`;
+	const user = fenceUntrusted("EMAIL", untrusted, input.nonce);
 
 	const properties: Record<string, unknown> = {
 		labels: {
@@ -487,7 +500,7 @@ export function buildClassifyRequest(input: {
 		properties.confidence = { type: "string", enum: [...VERDICT_CONFIDENCES] };
 		required.push("sender_kind", "confidence");
 	}
-	return { system, user, schema: { type: "object", properties, required }, keys };
+	return { system, user, untrusted, schema: { type: "object", properties, required }, keys };
 }
 
 export interface ClassifyResult {

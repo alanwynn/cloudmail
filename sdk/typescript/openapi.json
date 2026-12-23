@@ -83,6 +83,12 @@
 			"name": "Rules"
 		},
 		{
+			"name": "Forwarding"
+		},
+		{
+			"name": "Integrations"
+		},
+		{
 			"name": "Senders"
 		},
 		{
@@ -12149,6 +12155,24 @@
 									},
 									"stop_processing": {
 										"type": "boolean"
+									},
+									"trigger": {
+										"type": "string",
+										"enum": [
+											"received",
+											"reply_received",
+											"sent",
+											"bounced",
+											"opened",
+											"followup_due"
+										]
+									},
+									"unless": {
+										"type": "array",
+										"items": {
+											"$ref": "#/components/schemas/RuleCondition"
+										},
+										"maxItems": 10
 									}
 								},
 								"required": [
@@ -12260,6 +12284,24 @@
 									},
 									"stop_processing": {
 										"type": "boolean"
+									},
+									"trigger": {
+										"type": "string",
+										"enum": [
+											"received",
+											"reply_received",
+											"sent",
+											"bounced",
+											"opened",
+											"followup_due"
+										]
+									},
+									"unless": {
+										"type": "array",
+										"items": {
+											"$ref": "#/components/schemas/RuleCondition"
+										},
+										"maxItems": 10
 									}
 								}
 							}
@@ -12417,6 +12459,438 @@
 				"x-token-scope": "mailboxes:manage",
 				"x-mailbox-capability": [
 					"manageRules"
+				]
+			}
+		},
+		"/api/v1/mailboxes/{mailboxId}/rules/preview": {
+			"post": {
+				"operationId": "previewRule",
+				"tags": [
+					"Rules"
+				],
+				"summary": "Try a rule on recent mail without saving it",
+				"description": "Runs the rule over the newest stored messages (50 by default, up to 200) and says which would match and what it would do. Nothing is changed or sent.",
+				"parameters": [
+					{
+						"name": "mailboxId",
+						"in": "path",
+						"required": true,
+						"description": "Mailbox address, e.g. support@example.com (URL-encoded).",
+						"schema": {
+							"type": "string"
+						}
+					}
+				],
+				"requestBody": {
+					"required": true,
+					"content": {
+						"application/json": {
+							"schema": {
+								"type": "object",
+								"properties": {
+									"match_type": {
+										"type": "string",
+										"enum": [
+											"all",
+											"any"
+										]
+									},
+									"conditions": {
+										"type": "array",
+										"items": {
+											"$ref": "#/components/schemas/RuleCondition"
+										},
+										"minItems": 1,
+										"maxItems": 20
+									},
+									"actions": {
+										"type": "array",
+										"items": {
+											"$ref": "#/components/schemas/RuleAction"
+										},
+										"maxItems": 20
+									},
+									"trigger": {
+										"type": "string",
+										"enum": [
+											"received",
+											"reply_received",
+											"sent",
+											"bounced",
+											"opened",
+											"followup_due"
+										]
+									},
+									"unless": {
+										"type": "array",
+										"items": {
+											"$ref": "#/components/schemas/RuleCondition"
+										},
+										"maxItems": 10
+									},
+									"limit": {
+										"type": "integer",
+										"minimum": 1,
+										"maximum": 200
+									}
+								},
+								"required": [
+									"conditions"
+								]
+							}
+						}
+					}
+				},
+				"responses": {
+					"200": {
+						"description": "OK",
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/RulePreview"
+								}
+							}
+						}
+					},
+					"400": {
+						"$ref": "#/components/responses/BadRequest"
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					},
+					"403": {
+						"$ref": "#/components/responses/Forbidden"
+					},
+					"404": {
+						"$ref": "#/components/responses/NotFound"
+					},
+					"422": {
+						"$ref": "#/components/responses/Unprocessable"
+					}
+				},
+				"x-token-scope": "mailboxes:manage",
+				"x-mailbox-capability": [
+					"manageRules"
+				]
+			}
+		},
+		"/api/v1/mailboxes/{mailboxId}/rules/{ruleId}/test": {
+			"post": {
+				"operationId": "testRule",
+				"tags": [
+					"Rules"
+				],
+				"summary": "Why a rule does or does not match a stored message",
+				"parameters": [
+					{
+						"name": "mailboxId",
+						"in": "path",
+						"required": true,
+						"description": "Mailbox address, e.g. support@example.com (URL-encoded).",
+						"schema": {
+							"type": "string"
+						}
+					},
+					{
+						"name": "ruleId",
+						"in": "path",
+						"required": true,
+						"description": "Rule id.",
+						"schema": {
+							"type": "string"
+						}
+					}
+				],
+				"requestBody": {
+					"required": true,
+					"content": {
+						"application/json": {
+							"schema": {
+								"type": "object",
+								"properties": {
+									"email_id": {
+										"type": "string",
+										"minLength": 1,
+										"maxLength": 200
+									}
+								},
+								"required": [
+									"email_id"
+								]
+							}
+						}
+					}
+				},
+				"responses": {
+					"200": {
+						"description": "OK",
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/RuleTest"
+								}
+							}
+						}
+					},
+					"400": {
+						"$ref": "#/components/responses/BadRequest"
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					},
+					"403": {
+						"$ref": "#/components/responses/Forbidden"
+					},
+					"404": {
+						"$ref": "#/components/responses/NotFound"
+					}
+				},
+				"x-token-scope": "mailboxes:manage",
+				"x-mailbox-capability": [
+					"manageRules"
+				]
+			}
+		},
+		"/api/v1/mailboxes/{mailboxId}/rules/{ruleId}/runs": {
+			"get": {
+				"operationId": "listRuleRuns",
+				"tags": [
+					"Rules"
+				],
+				"summary": "Messages a rule matched lately, newest first",
+				"parameters": [
+					{
+						"name": "mailboxId",
+						"in": "path",
+						"required": true,
+						"description": "Mailbox address, e.g. support@example.com (URL-encoded).",
+						"schema": {
+							"type": "string"
+						}
+					},
+					{
+						"name": "ruleId",
+						"in": "path",
+						"required": true,
+						"description": "Rule id.",
+						"schema": {
+							"type": "string"
+						}
+					},
+					{
+						"name": "limit",
+						"in": "query",
+						"required": false,
+						"description": "Default 50.",
+						"schema": {
+							"type": "integer",
+							"minimum": 1,
+							"maximum": 200
+						}
+					}
+				],
+				"responses": {
+					"200": {
+						"description": "OK",
+						"content": {
+							"application/json": {
+								"schema": {
+									"type": "array",
+									"items": {
+										"$ref": "#/components/schemas/RuleRun"
+									}
+								}
+							}
+						}
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					},
+					"403": {
+						"$ref": "#/components/responses/Forbidden"
+					},
+					"404": {
+						"$ref": "#/components/responses/NotFound"
+					}
+				},
+				"x-token-scope": "mail:read",
+				"x-mailbox-capability": [
+					"manageRules"
+				]
+			}
+		},
+		"/api/v1/mailboxes/{mailboxId}/forward-addresses": {
+			"get": {
+				"operationId": "listForwardAddresses",
+				"tags": [
+					"Forwarding"
+				],
+				"summary": "Addresses this mailbox may forward to, confirmed or waiting",
+				"parameters": [
+					{
+						"name": "mailboxId",
+						"in": "path",
+						"required": true,
+						"description": "Mailbox address, e.g. support@example.com (URL-encoded).",
+						"schema": {
+							"type": "string"
+						}
+					}
+				],
+				"responses": {
+					"200": {
+						"description": "OK",
+						"content": {
+							"application/json": {
+								"schema": {
+									"type": "array",
+									"items": {
+										"$ref": "#/components/schemas/ForwardAddress"
+									}
+								}
+							}
+						}
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					},
+					"403": {
+						"$ref": "#/components/responses/Forbidden"
+					},
+					"404": {
+						"$ref": "#/components/responses/NotFound"
+					}
+				},
+				"x-token-scope": "mail:read",
+				"x-mailbox-capability": [
+					"manageSettings"
+				]
+			},
+			"post": {
+				"operationId": "addForwardAddress",
+				"tags": [
+					"Forwarding"
+				],
+				"summary": "Add a forward address; it must confirm from its own inbox",
+				"description": "Emails the address a confirmation link (valid 7 days) and tells the mailbox's people. 202 while it waits; 200 when it was already confirmed. With an API token this needs the `forwarding:manage` scope (403 `forwarding_scope_required`).",
+				"parameters": [
+					{
+						"name": "mailboxId",
+						"in": "path",
+						"required": true,
+						"description": "Mailbox address, e.g. support@example.com (URL-encoded).",
+						"schema": {
+							"type": "string"
+						}
+					}
+				],
+				"requestBody": {
+					"required": true,
+					"content": {
+						"application/json": {
+							"schema": {
+								"type": "object",
+								"properties": {
+									"address": {
+										"type": "string",
+										"minLength": 3,
+										"maxLength": 254
+									}
+								},
+								"required": [
+									"address"
+								]
+							}
+						}
+					}
+				},
+				"responses": {
+					"200": {
+						"description": "OK",
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ForwardAddressRequest"
+								}
+							}
+						}
+					},
+					"202": {
+						"description": "Waiting for confirmation",
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ForwardAddressRequest"
+								}
+							}
+						}
+					},
+					"400": {
+						"$ref": "#/components/responses/BadRequest"
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					},
+					"403": {
+						"$ref": "#/components/responses/Forbidden"
+					},
+					"404": {
+						"$ref": "#/components/responses/NotFound"
+					},
+					"422": {
+						"$ref": "#/components/responses/Unprocessable"
+					}
+				},
+				"x-token-scope": "mailboxes:manage",
+				"x-mailbox-capability": [
+					"manageSettings"
+				]
+			}
+		},
+		"/api/v1/mailboxes/{mailboxId}/forward-addresses/{address}": {
+			"delete": {
+				"operationId": "removeForwardAddress",
+				"tags": [
+					"Forwarding"
+				],
+				"summary": "Remove a forward address",
+				"parameters": [
+					{
+						"name": "mailboxId",
+						"in": "path",
+						"required": true,
+						"description": "Mailbox address, e.g. support@example.com (URL-encoded).",
+						"schema": {
+							"type": "string"
+						}
+					},
+					{
+						"name": "address",
+						"in": "path",
+						"required": true,
+						"description": "Forward address (URL-encoded).",
+						"schema": {
+							"type": "string"
+						}
+					}
+				],
+				"responses": {
+					"204": {
+						"description": "Removed"
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					},
+					"403": {
+						"$ref": "#/components/responses/Forbidden"
+					},
+					"404": {
+						"$ref": "#/components/responses/NotFound"
+					}
+				},
+				"x-token-scope": "mailboxes:manage",
+				"x-mailbox-capability": [
+					"manageSettings"
 				]
 			}
 		},
@@ -13372,6 +13846,93 @@
 				"x-mailbox-capability": [
 					"sendAs",
 					"sendOnBehalf"
+				]
+			}
+		},
+		"/api/v1/mailboxes/{mailboxId}/approvals/{id}/messages/{m}/attachments/{a}": {
+			"get": {
+				"operationId": "getHeldAttachment",
+				"tags": [
+					"Approvals"
+				],
+				"summary": "Download an attachment of a held message",
+				"description": "`m` and `a` are positions in the approval's `messages` and that message's `attachments`, from 0. Available while the approval is pending or failed; once it is sent or rejected the stored copy is removed and this returns 404.",
+				"parameters": [
+					{
+						"name": "mailboxId",
+						"in": "path",
+						"required": true,
+						"description": "Mailbox address, e.g. support@example.com (URL-encoded).",
+						"schema": {
+							"type": "string"
+						}
+					},
+					{
+						"name": "id",
+						"in": "path",
+						"required": true,
+						"description": "Resource id.",
+						"schema": {
+							"type": "string"
+						}
+					},
+					{
+						"name": "m",
+						"in": "path",
+						"required": true,
+						"description": "m",
+						"schema": {
+							"type": "string"
+						}
+					},
+					{
+						"name": "a",
+						"in": "path",
+						"required": true,
+						"description": "a",
+						"schema": {
+							"type": "string"
+						}
+					},
+					{
+						"name": "disposition",
+						"in": "query",
+						"required": false,
+						"description": "Ask for inline display (honoured for safe types only).",
+						"schema": {
+							"type": "string",
+							"enum": [
+								"inline",
+								"attachment"
+							]
+						}
+					}
+				],
+				"responses": {
+					"200": {
+						"description": "Attachment bytes",
+						"content": {
+							"application/octet-stream": {
+								"schema": {
+									"type": "string",
+									"contentMediaType": "application/octet-stream"
+								}
+							}
+						}
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					},
+					"403": {
+						"$ref": "#/components/responses/Forbidden"
+					},
+					"404": {
+						"$ref": "#/components/responses/NotFound"
+					}
+				},
+				"x-token-scope": "mail:read",
+				"x-mailbox-capability": [
+					"read"
 				]
 			}
 		},
@@ -18546,7 +19107,7 @@
 						"name": "address",
 						"in": "path",
 						"required": true,
-						"description": "address",
+						"description": "Forward address (URL-encoded).",
 						"schema": {
 							"type": "string"
 						}
@@ -18644,7 +19205,7 @@
 						"name": "address",
 						"in": "path",
 						"required": true,
-						"description": "address",
+						"description": "Forward address (URL-encoded).",
 						"schema": {
 							"type": "string"
 						}
@@ -18691,11 +19252,13 @@
 														"type": "string",
 														"enum": [
 															"message.received",
+															"message.reply_received",
 															"message.sent",
 															"message.delivery_failed",
 															"message.bounced",
 															"message.opened",
 															"message.clicked",
+															"followup.due",
 															"deliverability.warning",
 															"usage.budget_exceeded"
 														]
@@ -18737,6 +19300,859 @@
 					},
 					"403": {
 						"$ref": "#/components/responses/Forbidden"
+					}
+				},
+				"x-token-scope": "webhooks:manage"
+			}
+		},
+		"/api/v1/adapters": {
+			"get": {
+				"operationId": "listAdapters",
+				"tags": [
+					"Integrations"
+				],
+				"summary": "The integrations this deployment offers, and which are installed",
+				"responses": {
+					"200": {
+						"description": "OK",
+						"content": {
+							"application/json": {
+								"schema": {
+									"type": "array",
+									"items": {
+										"$ref": "#/components/schemas/Adapter"
+									}
+								}
+							}
+						}
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					},
+					"403": {
+						"$ref": "#/components/responses/Forbidden"
+					},
+					"503": {
+						"$ref": "#/components/responses/ServiceUnavailable"
+					}
+				},
+				"x-token-scope": "webhooks:manage"
+			}
+		},
+		"/api/v1/adapters/{type}/install": {
+			"post": {
+				"operationId": "installAdapter",
+				"tags": [
+					"Integrations"
+				],
+				"summary": "Install an adapter (administrators)",
+				"description": "Costs nothing until a connection uses it. With an API token: an administrator's token with `webhooks:manage` or `admin`.",
+				"parameters": [
+					{
+						"name": "type",
+						"in": "path",
+						"required": true,
+						"description": "Adapter type, such as discord.",
+						"schema": {
+							"type": "string"
+						}
+					}
+				],
+				"responses": {
+					"200": {
+						"description": "OK",
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Adapter"
+								}
+							}
+						}
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					},
+					"403": {
+						"$ref": "#/components/responses/Forbidden"
+					},
+					"404": {
+						"$ref": "#/components/responses/NotFound"
+					}
+				},
+				"x-token-scope": "webhooks:manage"
+			}
+		},
+		"/api/v1/adapters/{type}": {
+			"delete": {
+				"operationId": "removeAdapter",
+				"tags": [
+					"Integrations"
+				],
+				"summary": "Remove an adapter and every connection made with it (administrators)",
+				"parameters": [
+					{
+						"name": "type",
+						"in": "path",
+						"required": true,
+						"description": "Adapter type, such as discord.",
+						"schema": {
+							"type": "string"
+						}
+					}
+				],
+				"responses": {
+					"200": {
+						"description": "OK",
+						"content": {
+							"application/json": {
+								"schema": {
+									"type": "object",
+									"properties": {
+										"removed": {
+											"type": "array",
+											"items": {
+												"type": "string"
+											}
+										}
+									},
+									"required": [
+										"removed"
+									]
+								}
+							}
+						}
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					},
+					"403": {
+						"$ref": "#/components/responses/Forbidden"
+					},
+					"404": {
+						"$ref": "#/components/responses/NotFound"
+					}
+				},
+				"x-token-scope": "webhooks:manage"
+			}
+		},
+		"/api/v1/connections": {
+			"get": {
+				"operationId": "listConnections",
+				"tags": [
+					"Integrations"
+				],
+				"summary": "Connections you can manage",
+				"parameters": [
+					{
+						"name": "adapter",
+						"in": "query",
+						"required": false,
+						"schema": {
+							"type": "string",
+							"maxLength": 40,
+							"description": "The adapter, from GET /api/v1/adapters: `discord`, `slack`, `telegram`, `teams`, `ntfy`, `github`, or another this deployment offers."
+						}
+					},
+					{
+						"name": "mailbox",
+						"in": "query",
+						"required": false,
+						"description": "Only connections that cover this mailbox.",
+						"schema": {
+							"type": "string"
+						}
+					}
+				],
+				"responses": {
+					"200": {
+						"description": "OK",
+						"content": {
+							"application/json": {
+								"schema": {
+									"type": "array",
+									"items": {
+										"$ref": "#/components/schemas/Connection"
+									}
+								}
+							}
+						}
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					},
+					"403": {
+						"$ref": "#/components/responses/Forbidden"
+					}
+				},
+				"x-token-scope": "webhooks:manage"
+			},
+			"post": {
+				"operationId": "createConnection",
+				"tags": [
+					"Integrations"
+				],
+				"summary": "Connect a destination (a Discord or Slack channel, a Telegram chat, a Teams channel, an ntfy topic, a GitHub repository's issues) for some mailboxes",
+				"description": "`secret` is the adapter's credential: Discord, the channel webhook URL; Slack, the incoming webhook URL; Telegram, the bot token (then pair a chat); Teams, the Workflows URL; ntfy, the topic URL (`?auth=` for a protected topic); GitHub Issues, a fine-grained access token with Issues read and write on one repository, with `options.repo`. It is stored encrypted and never returned. A rule's `notify` action (or `create_ticket`, for a ticket connection) then names the connection's id. `mailboxes: null` (every mailbox) needs an administrator.",
+				"requestBody": {
+					"required": true,
+					"content": {
+						"application/json": {
+							"schema": {
+								"type": "object",
+								"properties": {
+									"adapter": {
+										"type": "string",
+										"maxLength": 40,
+										"description": "The adapter, from GET /api/v1/adapters: `discord`, `slack`, `telegram`, `teams`, `ntfy`, `github`, or another this deployment offers."
+									},
+									"name": {
+										"type": "string",
+										"minLength": 1,
+										"maxLength": 100
+									},
+									"mailboxes": {
+										"type": [
+											"array",
+											"null"
+										],
+										"items": {
+											"type": "string"
+										},
+										"minItems": 1,
+										"maxItems": 100
+									},
+									"secret": {
+										"type": "string",
+										"minLength": 1,
+										"maxLength": 2000
+									},
+									"options": {
+										"$ref": "#/components/schemas/ConnectionOptions"
+									}
+								},
+								"required": [
+									"adapter",
+									"name",
+									"mailboxes",
+									"secret"
+								]
+							}
+						}
+					}
+				},
+				"responses": {
+					"201": {
+						"description": "Created",
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Connection"
+								}
+							}
+						}
+					},
+					"400": {
+						"$ref": "#/components/responses/BadRequest"
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					},
+					"403": {
+						"$ref": "#/components/responses/Forbidden"
+					},
+					"409": {
+						"$ref": "#/components/responses/Conflict"
+					},
+					"422": {
+						"$ref": "#/components/responses/Unprocessable"
+					}
+				},
+				"x-token-scope": "webhooks:manage"
+			}
+		},
+		"/api/v1/connections/{id}": {
+			"get": {
+				"operationId": "getConnection",
+				"tags": [
+					"Integrations"
+				],
+				"summary": "One connection",
+				"parameters": [
+					{
+						"name": "id",
+						"in": "path",
+						"required": true,
+						"description": "Resource id.",
+						"schema": {
+							"type": "string"
+						}
+					}
+				],
+				"responses": {
+					"200": {
+						"description": "OK",
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Connection"
+								}
+							}
+						}
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					},
+					"403": {
+						"$ref": "#/components/responses/Forbidden"
+					},
+					"404": {
+						"$ref": "#/components/responses/NotFound"
+					}
+				},
+				"x-token-scope": "webhooks:manage"
+			},
+			"patch": {
+				"operationId": "updateConnection",
+				"tags": [
+					"Integrations"
+				],
+				"summary": "Rename, change mailboxes, or replace the credential (which also lifts a pause)",
+				"parameters": [
+					{
+						"name": "id",
+						"in": "path",
+						"required": true,
+						"description": "Resource id.",
+						"schema": {
+							"type": "string"
+						}
+					}
+				],
+				"requestBody": {
+					"required": true,
+					"content": {
+						"application/json": {
+							"schema": {
+								"type": "object",
+								"properties": {
+									"name": {
+										"type": "string",
+										"minLength": 1,
+										"maxLength": 100
+									},
+									"mailboxes": {
+										"type": [
+											"array",
+											"null"
+										],
+										"items": {
+											"type": "string"
+										},
+										"minItems": 1,
+										"maxItems": 100
+									},
+									"secret": {
+										"type": "string",
+										"minLength": 1,
+										"maxLength": 2000
+									},
+									"options": {
+										"$ref": "#/components/schemas/ConnectionOptions"
+									}
+								}
+							}
+						}
+					}
+				},
+				"responses": {
+					"200": {
+						"description": "OK",
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Connection"
+								}
+							}
+						}
+					},
+					"400": {
+						"$ref": "#/components/responses/BadRequest"
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					},
+					"403": {
+						"$ref": "#/components/responses/Forbidden"
+					},
+					"404": {
+						"$ref": "#/components/responses/NotFound"
+					},
+					"409": {
+						"$ref": "#/components/responses/Conflict"
+					},
+					"422": {
+						"$ref": "#/components/responses/Unprocessable"
+					}
+				},
+				"x-token-scope": "webhooks:manage"
+			},
+			"delete": {
+				"operationId": "deleteConnection",
+				"tags": [
+					"Integrations"
+				],
+				"summary": "Delete a connection and its queue",
+				"parameters": [
+					{
+						"name": "id",
+						"in": "path",
+						"required": true,
+						"description": "Resource id.",
+						"schema": {
+							"type": "string"
+						}
+					}
+				],
+				"responses": {
+					"204": {
+						"description": "Deleted"
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					},
+					"403": {
+						"$ref": "#/components/responses/Forbidden"
+					},
+					"404": {
+						"$ref": "#/components/responses/NotFound"
+					}
+				},
+				"x-token-scope": "webhooks:manage"
+			}
+		},
+		"/api/v1/connections/{id}/pair": {
+			"post": {
+				"operationId": "pairConnection",
+				"tags": [
+					"Integrations"
+				],
+				"summary": "Telegram: list the chats that messaged the bot, or pair one",
+				"description": "Without `chatId`, lists the chats that wrote to the bot lately (Telegram's getUpdates). With `chatId` from that list, pairs it; a chat that never wrote to the bot is refused. Pairing lifts a \"pair a chat first\" pause.",
+				"parameters": [
+					{
+						"name": "id",
+						"in": "path",
+						"required": true,
+						"description": "Resource id.",
+						"schema": {
+							"type": "string"
+						}
+					}
+				],
+				"requestBody": {
+					"required": true,
+					"content": {
+						"application/json": {
+							"schema": {
+								"type": "object",
+								"properties": {
+									"chatId": {
+										"type": "string",
+										"maxLength": 40
+									}
+								}
+							}
+						}
+					}
+				},
+				"responses": {
+					"200": {
+						"description": "OK",
+						"content": {
+							"application/json": {
+								"schema": {
+									"type": "object",
+									"properties": {
+										"chats": {
+											"type": "array",
+											"items": {
+												"$ref": "#/components/schemas/TelegramChat"
+											}
+										},
+										"connection": {
+											"$ref": "#/components/schemas/Connection"
+										}
+									},
+									"required": [
+										"chats",
+										"connection"
+									]
+								}
+							}
+						}
+					},
+					"400": {
+						"$ref": "#/components/responses/BadRequest"
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					},
+					"403": {
+						"$ref": "#/components/responses/Forbidden"
+					},
+					"404": {
+						"$ref": "#/components/responses/NotFound"
+					},
+					"409": {
+						"$ref": "#/components/responses/Conflict"
+					},
+					"422": {
+						"$ref": "#/components/responses/Unprocessable"
+					},
+					"502": {
+						"$ref": "#/components/responses/BadGateway"
+					},
+					"503": {
+						"$ref": "#/components/responses/ServiceUnavailable"
+					}
+				},
+				"x-token-scope": "webhooks:manage"
+			}
+		},
+		"/api/v1/connections/{id}/test": {
+			"post": {
+				"operationId": "testConnection",
+				"tags": [
+					"Integrations"
+				],
+				"summary": "Send a sample notification now",
+				"description": "For a ticket connection, a read-only check of the credential and the repository or team instead: no ticket is opened.",
+				"parameters": [
+					{
+						"name": "id",
+						"in": "path",
+						"required": true,
+						"description": "Resource id.",
+						"schema": {
+							"type": "string"
+						}
+					}
+				],
+				"responses": {
+					"200": {
+						"description": "OK",
+						"content": {
+							"application/json": {
+								"schema": {
+									"type": "object",
+									"properties": {
+										"ok": {
+											"type": "boolean"
+										},
+										"status": {
+											"type": [
+												"integer",
+												"null"
+											]
+										},
+										"error": {
+											"type": [
+												"string",
+												"null"
+											]
+										},
+										"detail": {
+											"type": "string",
+											"description": "Ticket connections: what the check found."
+										}
+									},
+									"required": [
+										"ok",
+										"status",
+										"error"
+									]
+								}
+							}
+						}
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					},
+					"403": {
+						"$ref": "#/components/responses/Forbidden"
+					},
+					"404": {
+						"$ref": "#/components/responses/NotFound"
+					},
+					"409": {
+						"$ref": "#/components/responses/Conflict"
+					}
+				},
+				"x-token-scope": "webhooks:manage"
+			}
+		},
+		"/api/v1/connections/{id}/deliveries": {
+			"get": {
+				"operationId": "listConnectionDeliveries",
+				"tags": [
+					"Integrations"
+				],
+				"summary": "Recent notifications through this connection, newest first",
+				"parameters": [
+					{
+						"name": "id",
+						"in": "path",
+						"required": true,
+						"description": "Resource id.",
+						"schema": {
+							"type": "string"
+						}
+					},
+					{
+						"name": "limit",
+						"in": "query",
+						"required": false,
+						"description": "Default 50.",
+						"schema": {
+							"type": "integer",
+							"minimum": 1,
+							"maximum": 200
+						}
+					}
+				],
+				"responses": {
+					"200": {
+						"description": "OK",
+						"content": {
+							"application/json": {
+								"schema": {
+									"type": "array",
+									"items": {
+										"$ref": "#/components/schemas/NotifyDelivery"
+									}
+								}
+							}
+						}
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					},
+					"403": {
+						"$ref": "#/components/responses/Forbidden"
+					},
+					"404": {
+						"$ref": "#/components/responses/NotFound"
+					}
+				},
+				"x-token-scope": "webhooks:manage"
+			}
+		},
+		"/api/v1/connections/{id}/deliveries/{deliveryId}/retry": {
+			"post": {
+				"operationId": "retryConnectionDelivery",
+				"tags": [
+					"Integrations"
+				],
+				"summary": "Send one notification again now",
+				"parameters": [
+					{
+						"name": "id",
+						"in": "path",
+						"required": true,
+						"description": "Resource id.",
+						"schema": {
+							"type": "string"
+						}
+					},
+					{
+						"name": "deliveryId",
+						"in": "path",
+						"required": true,
+						"description": "Notification id, from GET /api/v1/connections/{id}/deliveries.",
+						"schema": {
+							"type": "string"
+						}
+					}
+				],
+				"responses": {
+					"200": {
+						"description": "OK",
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/NotifyDelivery"
+								}
+							}
+						}
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					},
+					"403": {
+						"$ref": "#/components/responses/Forbidden"
+					},
+					"404": {
+						"$ref": "#/components/responses/NotFound"
+					}
+				},
+				"x-token-scope": "webhooks:manage"
+			}
+		},
+		"/api/v1/connections/{id}/tickets": {
+			"get": {
+				"operationId": "listConnectionTickets",
+				"tags": [
+					"Integrations"
+				],
+				"summary": "Recent tickets a ticket connection opened, newest first",
+				"description": "One ticket per conversation; replies to it are added as comments. Only tickets for mailboxes the connection covers now.",
+				"parameters": [
+					{
+						"name": "id",
+						"in": "path",
+						"required": true,
+						"description": "Resource id.",
+						"schema": {
+							"type": "string"
+						}
+					},
+					{
+						"name": "limit",
+						"in": "query",
+						"required": false,
+						"description": "Default 50.",
+						"schema": {
+							"type": "integer",
+							"minimum": 1,
+							"maximum": 200
+						}
+					}
+				],
+				"responses": {
+					"200": {
+						"description": "OK",
+						"content": {
+							"application/json": {
+								"schema": {
+									"type": "array",
+									"items": {
+										"$ref": "#/components/schemas/Ticket"
+									}
+								}
+							}
+						}
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					},
+					"403": {
+						"$ref": "#/components/responses/Forbidden"
+					},
+					"404": {
+						"$ref": "#/components/responses/NotFound"
+					},
+					"422": {
+						"$ref": "#/components/responses/Unprocessable"
+					}
+				},
+				"x-token-scope": "webhooks:manage"
+			}
+		},
+		"/api/v1/connections/{id}/tickets/{ticketId}/retry": {
+			"post": {
+				"operationId": "retryConnectionTicket",
+				"tags": [
+					"Integrations"
+				],
+				"summary": "Try a failed ticket again now",
+				"description": "A ticket whose create may have reached the service is looked for first. The exception: when `lastError` says CloudMail cannot check for a duplicate, look in the repository before retrying, because that retry opens a new issue. For a linked ticket, its failed replies are sent again.",
+				"parameters": [
+					{
+						"name": "id",
+						"in": "path",
+						"required": true,
+						"description": "Resource id.",
+						"schema": {
+							"type": "string"
+						}
+					},
+					{
+						"name": "ticketId",
+						"in": "path",
+						"required": true,
+						"description": "ticketId",
+						"schema": {
+							"type": "string"
+						}
+					}
+				],
+				"responses": {
+					"200": {
+						"description": "OK",
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Ticket"
+								}
+							}
+						}
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					},
+					"403": {
+						"$ref": "#/components/responses/Forbidden"
+					},
+					"404": {
+						"$ref": "#/components/responses/NotFound"
+					},
+					"409": {
+						"$ref": "#/components/responses/Conflict"
+					},
+					"422": {
+						"$ref": "#/components/responses/Unprocessable"
+					}
+				},
+				"x-token-scope": "webhooks:manage"
+			}
+		},
+		"/api/v1/connections/{id}/adopt": {
+			"post": {
+				"operationId": "adoptConnection",
+				"tags": [
+					"Integrations"
+				],
+				"summary": "Take over a connection paused because its owner lost access (administrators)",
+				"parameters": [
+					{
+						"name": "id",
+						"in": "path",
+						"required": true,
+						"description": "Resource id.",
+						"schema": {
+							"type": "string"
+						}
+					}
+				],
+				"responses": {
+					"200": {
+						"description": "OK",
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Connection"
+								}
+							}
+						}
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					},
+					"403": {
+						"$ref": "#/components/responses/Forbidden"
+					},
+					"404": {
+						"$ref": "#/components/responses/NotFound"
 					}
 				},
 				"x-token-scope": "webhooks:manage"
@@ -18823,11 +20239,13 @@
 											"type": "string",
 											"enum": [
 												"message.received",
+												"message.reply_received",
 												"message.sent",
 												"message.delivery_failed",
 												"message.bounced",
 												"message.opened",
 												"message.clicked",
+												"followup.due",
 												"deliverability.warning",
 												"usage.budget_exceeded"
 											]
@@ -18901,6 +20319,109 @@
 					},
 					"409": {
 						"$ref": "#/components/responses/IdempotencyConflict"
+					},
+					"503": {
+						"$ref": "#/components/responses/ServiceUnavailable"
+					}
+				},
+				"x-token-scope": "webhooks:manage"
+			}
+		},
+		"/api/v1/webhooks/engine": {
+			"get": {
+				"operationId": "getWebhookEngine",
+				"tags": [
+					"Webhooks"
+				],
+				"summary": "How webhooks are sent: each endpoint's own queue or the shared one (administrators)",
+				"description": "Since 1.31.0 each endpoint moves to its own queue (a Durable Object), one at a time, with the same ids, payloads, signatures and event ids. Events queued before an endpoint moved are still sent from the shared queue, and its delivery log merges both.",
+				"responses": {
+					"200": {
+						"description": "OK",
+						"content": {
+							"application/json": {
+								"schema": {
+									"type": "object",
+									"properties": {
+										"engine": {
+											"$ref": "#/components/schemas/WebhookEngine"
+										}
+									},
+									"required": [
+										"engine"
+									]
+								}
+							}
+						}
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					},
+					"403": {
+						"$ref": "#/components/responses/Forbidden"
+					},
+					"503": {
+						"$ref": "#/components/responses/ServiceUnavailable"
+					}
+				},
+				"x-token-scope": "webhooks:manage"
+			},
+			"put": {
+				"operationId": "setWebhookEngine",
+				"tags": [
+					"Webhooks"
+				],
+				"summary": "Choose where endpoints run; `legacy` moves them all back at once (administrators)",
+				"description": "`legacy` is the roll back: new events and events not yet handed over queue in the shared queue at once, and each endpoint's own queue still sends what it already has. Set it, and wait until `pending.shard` is 0, before deploying a version older than 1.31.0.",
+				"requestBody": {
+					"required": true,
+					"content": {
+						"application/json": {
+							"schema": {
+								"type": "object",
+								"properties": {
+									"target": {
+										"type": "string",
+										"enum": [
+											"shard",
+											"legacy"
+										]
+									}
+								},
+								"required": [
+									"target"
+								]
+							}
+						}
+					}
+				},
+				"responses": {
+					"200": {
+						"description": "OK",
+						"content": {
+							"application/json": {
+								"schema": {
+									"type": "object",
+									"properties": {
+										"engine": {
+											"$ref": "#/components/schemas/WebhookEngine"
+										}
+									},
+									"required": [
+										"engine"
+									]
+								}
+							}
+						}
+					},
+					"400": {
+						"$ref": "#/components/responses/BadRequest"
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					},
+					"403": {
+						"$ref": "#/components/responses/Forbidden"
 					},
 					"503": {
 						"$ref": "#/components/responses/ServiceUnavailable"
@@ -18994,11 +20515,13 @@
 											"type": "string",
 											"enum": [
 												"message.received",
+												"message.reply_received",
 												"message.sent",
 												"message.delivery_failed",
 												"message.bounced",
 												"message.opened",
 												"message.clicked",
+												"followup.due",
 												"deliverability.warning",
 												"usage.budget_exceeded"
 											]
@@ -19094,11 +20617,13 @@
 											"type": "string",
 											"enum": [
 												"message.received",
+												"message.reply_received",
 												"message.sent",
 												"message.delivery_failed",
 												"message.bounced",
 												"message.opened",
 												"message.clicked",
+												"followup.due",
 												"deliverability.warning",
 												"usage.budget_exceeded"
 											]
@@ -20148,6 +21673,7 @@
 															"mailboxes:manage",
 															"domains:manage",
 															"webhooks:manage",
+															"forwarding:manage",
 															"admin"
 														]
 													}
@@ -20223,6 +21749,7 @@
 															"mailboxes:manage",
 															"domains:manage",
 															"webhooks:manage",
+															"forwarding:manage",
 															"admin"
 														]
 													}
@@ -20294,11 +21821,13 @@
 														"type": "string",
 														"enum": [
 															"message.received",
+															"message.reply_received",
 															"message.sent",
 															"message.delivery_failed",
 															"message.bounced",
 															"message.opened",
 															"message.clicked",
+															"followup.due",
 															"deliverability.warning",
 															"usage.budget_exceeded"
 														]
@@ -20446,6 +21975,7 @@
 																"mailboxes:manage",
 																"domains:manage",
 																"webhooks:manage",
+																"forwarding:manage",
 																"admin"
 															]
 														}
@@ -20518,7 +22048,7 @@
 						"name": "address",
 						"in": "path",
 						"required": true,
-						"description": "address",
+						"description": "Forward address (URL-encoded).",
 						"schema": {
 							"type": "string"
 						}
@@ -20586,6 +22116,7 @@
 															"mailboxes:manage",
 															"domains:manage",
 															"webhooks:manage",
+															"forwarding:manage",
 															"admin"
 														]
 													}
@@ -20659,7 +22190,7 @@
 						"name": "address",
 						"in": "path",
 						"required": true,
-						"description": "address",
+						"description": "Forward address (URL-encoded).",
 						"schema": {
 							"type": "string"
 						}
@@ -20752,6 +22283,7 @@
 															"mailboxes:manage",
 															"domains:manage",
 															"webhooks:manage",
+															"forwarding:manage",
 															"admin"
 														]
 													}
@@ -20827,7 +22359,7 @@
 						"name": "address",
 						"in": "path",
 						"required": true,
-						"description": "address",
+						"description": "Forward address (URL-encoded).",
 						"schema": {
 							"type": "string"
 						}
@@ -20940,11 +22472,13 @@
 												"type": "string",
 												"enum": [
 													"message.received",
+													"message.reply_received",
 													"message.sent",
 													"message.delivery_failed",
 													"message.bounced",
 													"message.opened",
 													"message.clicked",
+													"followup.due",
 													"deliverability.warning",
 													"usage.budget_exceeded"
 												]
@@ -21004,11 +22538,13 @@
 							"type": "string",
 							"enum": [
 								"message.received",
+								"message.reply_received",
 								"message.sent",
 								"message.delivery_failed",
 								"message.bounced",
 								"message.opened",
 								"message.clicked",
+								"followup.due",
 								"deliverability.warning",
 								"usage.budget_exceeded"
 							]
@@ -21156,11 +22692,13 @@
 							"type": "string",
 							"enum": [
 								"message.received",
+								"message.reply_received",
 								"message.sent",
 								"message.delivery_failed",
 								"message.bounced",
 								"message.opened",
 								"message.clicked",
+								"followup.due",
 								"deliverability.warning",
 								"usage.budget_exceeded"
 							]
@@ -21232,8 +22770,76 @@
 							"integer",
 							"null"
 						]
+					},
+					"engine": {
+						"type": "string",
+						"enum": [
+							"legacy",
+							"shard"
+						],
+						"description": "Which engine sends its deliveries: `shard`, its own queue (Durable Object), or `legacy`, the deployment's shared queue. See GET /api/v1/webhooks/engine."
 					}
 				}
+			},
+			"WebhookEngine": {
+				"type": "object",
+				"properties": {
+					"target": {
+						"type": "string",
+						"enum": [
+							"shard",
+							"legacy"
+						],
+						"description": "Where endpoints should run. `shard` (default): moved one at a time to their own queues. `legacy`: all back to the shared queue at once."
+					},
+					"available": {
+						"type": "boolean",
+						"description": "Whether shards can be used here (the CONNECTORS Durable Object binding exists)."
+					},
+					"endpoints": {
+						"type": "object",
+						"properties": {
+							"legacy": {
+								"type": "integer"
+							},
+							"shard": {
+								"type": "integer"
+							}
+						},
+						"required": [
+							"legacy",
+							"shard"
+						]
+					},
+					"pending": {
+						"type": "object",
+						"properties": {
+							"legacy": {
+								"type": "integer",
+								"description": "Deliveries waiting in the shared queue."
+							},
+							"shard": {
+								"type": "integer",
+								"description": "Deliveries waiting in endpoints' own queues, as they last reported."
+							}
+						},
+						"required": [
+							"legacy",
+							"shard"
+						]
+					},
+					"handingOver": {
+						"type": "integer",
+						"description": "Events accepted but not yet handed to an endpoint's own queue."
+					}
+				},
+				"required": [
+					"target",
+					"available",
+					"endpoints",
+					"pending",
+					"handingOver"
+				]
 			},
 			"WebhookDelivery": {
 				"type": "object",
@@ -21251,11 +22857,13 @@
 						"type": "string",
 						"enum": [
 							"message.received",
+							"message.reply_received",
 							"message.sent",
 							"message.delivery_failed",
 							"message.bounced",
 							"message.opened",
 							"message.clicked",
+							"followup.due",
 							"deliverability.warning",
 							"usage.budget_exceeded"
 						]
@@ -23180,6 +24788,10 @@
 							"integer"
 						],
 						"description": "Refused at delivery; no blob stored."
+					},
+					"url": {
+						"type": "string",
+						"description": "Only for an image the body shows with `cid:`: a signed path that serves it without a session, for the web app's sandboxed message frame. Expires within two days."
 					}
 				},
 				"required": [
@@ -25388,7 +27000,21 @@
 								"description": "End of the auto-reply window."
 							},
 							"knownSendersOnly": {
-								"type": "boolean"
+								"type": "boolean",
+								"description": "Older form of `audience: known`."
+							},
+							"audience": {
+								"type": "string",
+								"enum": [
+									"everyone",
+									"known",
+									"internal"
+								],
+								"description": "Who gets the away message: everyone, people this mailbox has written to, or people at its own domain."
+							},
+							"internalMessage": {
+								"type": "string",
+								"description": "A different message for senders at the mailbox's own domain; empty uses `message`."
 							}
 						},
 						"additionalProperties": false
@@ -25884,12 +27510,28 @@
 						"type": "string",
 						"enum": [
 							"from",
+							"from_domain",
+							"from_name",
 							"to",
 							"cc",
 							"recipient",
+							"delivered_to",
 							"subject",
 							"body",
-							"has_attachment"
+							"header",
+							"list_id",
+							"is_list",
+							"automated",
+							"is_reply",
+							"reply_to_sent",
+							"has_attachment",
+							"attachment_name",
+							"attachment_type",
+							"size",
+							"auth",
+							"spam",
+							"sender_known",
+							"always"
 						]
 					},
 					"operator": {
@@ -25898,15 +27540,27 @@
 							"contains",
 							"not_contains",
 							"equals",
+							"not_equals",
 							"starts_with",
 							"ends_with",
+							"matches",
 							"domain_is",
-							"is_true"
+							"exists",
+							"is_true",
+							"is_false",
+							"greater_than",
+							"less_than"
 						]
 					},
 					"value": {
 						"type": "string",
-						"maxLength": 500
+						"maxLength": 500,
+						"description": "Compared case-insensitively. Not used by is_true, is_false and exists. For size: bytes, or with k or mb (`500k`, `10mb`)."
+					},
+					"name": {
+						"type": "string",
+						"maxLength": 100,
+						"description": "For `header` conditions: the header's name, such as `X-Priority`."
 					}
 				},
 				"required": [
@@ -25921,17 +27575,26 @@
 						"type": "string",
 						"enum": [
 							"move_to_folder",
+							"archive",
 							"apply_label",
 							"mark_read",
 							"star",
 							"trash",
+							"mark_spam",
+							"mute_thread",
 							"set_priority",
-							"skip_auto_draft"
+							"skip_auto_draft",
+							"forward",
+							"copy_to_mailbox",
+							"reply_with_template",
+							"notify",
+							"create_ticket"
 						]
 					},
 					"value": {
 						"type": "string",
-						"maxLength": 200
+						"maxLength": 254,
+						"description": "Folder id, label id, `high`/`low`, or an address. `forward` needs a confirmed forward address of this mailbox; `copy_to_mailbox` another mailbox here that you can read. `notify` and `create_ticket` take a connection id (`con_…`) that covers this mailbox: a chat connection for `notify`, a ticket connection (GitHub Issues) for `create_ticket`. `create_ticket` opens one ticket per conversation and adds replies as comments; it is for `received` and `reply_received` rules only, and it never acts on automated mail, list mail or mail from ticket systems (github.com, linear.app, atlassian.net, zendesk.com), whatever the rule's `unless` conditions say."
 					}
 				},
 				"required": [
@@ -25974,6 +27637,25 @@
 					},
 					"stop_processing": {
 						"type": "boolean"
+					},
+					"trigger": {
+						"type": "string",
+						"enum": [
+							"received",
+							"reply_received",
+							"sent",
+							"bounced",
+							"opened",
+							"followup_due"
+						],
+						"description": "`received`, or `reply_received`: only replies to mail this mailbox sent."
+					},
+					"unless": {
+						"type": "array",
+						"items": {
+							"$ref": "#/components/schemas/RuleCondition"
+						},
+						"description": "If any of these matches, the rule is skipped."
 					}
 				},
 				"required": [
@@ -25982,6 +27664,655 @@
 					"enabled",
 					"conditions",
 					"actions"
+				]
+			},
+			"RuleOutcome": {
+				"type": "object",
+				"properties": {
+					"folder": {
+						"type": "string"
+					},
+					"labelIds": {
+						"type": "array",
+						"items": {
+							"type": "string"
+						}
+					},
+					"markRead": {
+						"type": "boolean"
+					},
+					"star": {
+						"type": "boolean"
+					},
+					"priority": {
+						"type": "string",
+						"enum": [
+							"high",
+							"low"
+						]
+					},
+					"muteThread": {
+						"type": "boolean"
+					},
+					"skipAutoDraft": {
+						"type": "boolean"
+					},
+					"jobs": {
+						"type": "array",
+						"items": {
+							"type": "object",
+							"properties": {
+								"type": {
+									"type": "string",
+									"enum": [
+										"forward",
+										"copy_to_mailbox"
+									]
+								},
+								"target": {
+									"type": "string"
+								},
+								"ruleId": {
+									"type": "string"
+								}
+							},
+							"required": [
+								"type",
+								"target"
+							]
+						}
+					}
+				},
+				"required": [
+					"labelIds",
+					"jobs"
+				]
+			},
+			"RulePreview": {
+				"type": "object",
+				"properties": {
+					"scanned": {
+						"type": "integer",
+						"description": "Messages looked at, newest first."
+					},
+					"matches": {
+						"type": "array",
+						"items": {
+							"type": "object",
+							"properties": {
+								"emailId": {
+									"type": "string"
+								},
+								"subject": {
+									"type": "string"
+								},
+								"sender": {
+									"type": "string"
+								},
+								"date": {
+									"type": [
+										"string",
+										"null"
+									]
+								},
+								"outcome": {
+									"$ref": "#/components/schemas/RuleOutcome"
+								}
+							},
+							"required": [
+								"emailId",
+								"subject",
+								"sender",
+								"outcome"
+							]
+						}
+					}
+				},
+				"required": [
+					"scanned",
+					"matches"
+				]
+			},
+			"RuleTest": {
+				"type": "object",
+				"properties": {
+					"rule_id": {
+						"type": "string"
+					},
+					"email_id": {
+						"type": "string"
+					},
+					"matched": {
+						"type": "boolean",
+						"description": "Whether the rule, as saved, would act on this message (an off rule never does)."
+					},
+					"enabled": {
+						"type": "boolean"
+					},
+					"trigger": {
+						"type": "string",
+						"enum": [
+							"received",
+							"reply_received",
+							"sent",
+							"bounced",
+							"opened",
+							"followup_due"
+						]
+					},
+					"match_type": {
+						"type": "string",
+						"enum": [
+							"all",
+							"any"
+						]
+					},
+					"triggerMatched": {
+						"type": "boolean"
+					},
+					"conditions": {
+						"type": "array",
+						"items": {
+							"type": "object",
+							"properties": {
+								"condition": {
+									"$ref": "#/components/schemas/RuleCondition"
+								},
+								"matched": {
+									"type": "boolean"
+								}
+							},
+							"required": [
+								"condition",
+								"matched"
+							]
+						}
+					},
+					"unless": {
+						"type": "array",
+						"items": {
+							"type": "object",
+							"properties": {
+								"condition": {
+									"$ref": "#/components/schemas/RuleCondition"
+								},
+								"matched": {
+									"type": "boolean"
+								}
+							},
+							"required": [
+								"condition",
+								"matched"
+							]
+						}
+					},
+					"outcome": {
+						"anyOf": [
+							{
+								"$ref": "#/components/schemas/RuleOutcome"
+							},
+							{
+								"type": "null"
+							}
+						]
+					}
+				},
+				"required": [
+					"rule_id",
+					"email_id",
+					"matched",
+					"enabled",
+					"trigger",
+					"match_type",
+					"triggerMatched",
+					"conditions",
+					"unless",
+					"outcome"
+				]
+			},
+			"RuleRun": {
+				"type": "object",
+				"properties": {
+					"ruleId": {
+						"type": "string"
+					},
+					"emailId": {
+						"type": "string"
+					},
+					"subject": {
+						"type": [
+							"string",
+							"null"
+						]
+					},
+					"sender": {
+						"type": [
+							"string",
+							"null"
+						]
+					},
+					"actions": {
+						"type": "array",
+						"items": {
+							"type": "string"
+						}
+					},
+					"at": {
+						"type": "string"
+					}
+				},
+				"required": [
+					"ruleId",
+					"emailId",
+					"actions",
+					"at"
+				]
+			},
+			"Adapter": {
+				"type": "object",
+				"properties": {
+					"type": {
+						"type": "string",
+						"maxLength": 40,
+						"description": "The adapter, from GET /api/v1/adapters: `discord`, `slack`, `telegram`, `teams`, `ntfy`, `github`, or another this deployment offers."
+					},
+					"kind": {
+						"type": "string",
+						"enum": [
+							"notify",
+							"ticket"
+						],
+						"description": "`notify` posts a message (rule action `notify`); `ticket` opens a ticket per conversation (rule action `create_ticket`)."
+					},
+					"label": {
+						"type": "string"
+					},
+					"description": {
+						"type": "string"
+					},
+					"secretLabel": {
+						"type": "string",
+						"description": "What the credential is."
+					},
+					"secretHelp": {
+						"type": "string",
+						"description": "Where to get it."
+					},
+					"needsPairing": {
+						"type": "boolean",
+						"description": "Telegram: a chat must be paired (POST /connections/{id}/pair) before anything is sent."
+					},
+					"optionFields": {
+						"type": "array",
+						"items": {
+							"type": "object",
+							"properties": {
+								"key": {
+									"type": "string",
+									"enum": [
+										"repo",
+										"teamId"
+									]
+								},
+								"label": {
+									"type": "string"
+								},
+								"help": {
+									"type": "string"
+								},
+								"placeholder": {
+									"type": "string"
+								},
+								"required": {
+									"type": "boolean"
+								}
+							},
+							"required": [
+								"key",
+								"label",
+								"help",
+								"placeholder",
+								"required"
+							]
+						},
+						"description": "Settings a connection needs beside the credential, sent in `options` (GitHub Issues: `repo`)."
+					},
+					"preview": {
+						"type": "boolean",
+						"description": "Built but not offered yet; listed only when the deployment turns it on."
+					},
+					"installed": {
+						"type": "boolean"
+					}
+				},
+				"required": [
+					"type",
+					"kind",
+					"label",
+					"description",
+					"secretLabel",
+					"secretHelp",
+					"installed"
+				]
+			},
+			"Connection": {
+				"type": "object",
+				"properties": {
+					"id": {
+						"type": "string",
+						"description": "`con_` and 24 hex characters."
+					},
+					"adapter": {
+						"type": "string",
+						"maxLength": 40,
+						"description": "The adapter, from GET /api/v1/adapters: `discord`, `slack`, `telegram`, `teams`, `ntfy`, `github`, or another this deployment offers."
+					},
+					"name": {
+						"type": "string"
+					},
+					"mailboxes": {
+						"type": [
+							"array",
+							"null"
+						],
+						"items": {
+							"type": "string",
+							"description": "Mailboxes whose rules may use it; null for every mailbox."
+						}
+					},
+					"status": {
+						"type": "string",
+						"enum": [
+							"active",
+							"paused"
+						]
+					},
+					"pausedReason": {
+						"type": [
+							"string",
+							"null"
+						]
+					},
+					"secretHint": {
+						"type": "string",
+						"description": "The end of the credential (for ntfy, also its server). The credential itself is never returned."
+					},
+					"options": {
+						"$ref": "#/components/schemas/ConnectionOptions"
+					},
+					"createdBy": {
+						"type": [
+							"string",
+							"null"
+						]
+					},
+					"createdAt": {
+						"type": "string"
+					},
+					"updatedAt": {
+						"type": "string"
+					}
+				},
+				"required": [
+					"id",
+					"adapter",
+					"name",
+					"mailboxes",
+					"status",
+					"secretHint",
+					"options",
+					"createdAt",
+					"updatedAt"
+				]
+			},
+			"ConnectionOptions": {
+				"type": "object",
+				"properties": {
+					"chatId": {
+						"type": "string",
+						"description": "Telegram: the paired chat (a user or group id, or a channel's @name)."
+					},
+					"chatName": {
+						"type": "string",
+						"description": "Telegram: the chat's name when it was paired."
+					},
+					"repo": {
+						"type": "string",
+						"description": "GitHub Issues: the repository issues go to, `owner/name`. Required for GitHub Issues."
+					},
+					"teamId": {
+						"type": "string",
+						"description": "A team's id (a UUID), for adapters that need one."
+					}
+				}
+			},
+			"Ticket": {
+				"type": "object",
+				"properties": {
+					"id": {
+						"type": "string",
+						"description": "`tkt_` and 20 hex characters."
+					},
+					"state": {
+						"type": "string",
+						"enum": [
+							"pending",
+							"searching",
+							"creating",
+							"linked",
+							"failed"
+						],
+						"description": "`pending`: waiting to be created; `creating`: a create was sent; `searching`: looking for an issue a create may have made, before creating again; `linked`: the issue exists; `failed`: given up (retry it)."
+					},
+					"remoteKey": {
+						"type": [
+							"string",
+							"null"
+						],
+						"description": "The issue's key, such as `#12`."
+					},
+					"url": {
+						"type": [
+							"string",
+							"null"
+						]
+					},
+					"subject": {
+						"type": "string"
+					},
+					"mailbox": {
+						"type": "string"
+					},
+					"deliveredTo": {
+						"type": "string",
+						"description": "The address the conversation was delivered to. Replies to it are kept apart per address."
+					},
+					"lastError": {
+						"type": [
+							"string",
+							"null"
+						]
+					},
+					"comments": {
+						"type": "object",
+						"properties": {
+							"sent": {
+								"type": "integer"
+							},
+							"pending": {
+								"type": "integer"
+							},
+							"failed": {
+								"type": "integer"
+							}
+						},
+						"required": [
+							"sent",
+							"pending",
+							"failed"
+						]
+					},
+					"createdAt": {
+						"type": "string"
+					},
+					"updatedAt": {
+						"type": "string"
+					}
+				},
+				"required": [
+					"id",
+					"state",
+					"remoteKey",
+					"url",
+					"subject",
+					"mailbox",
+					"deliveredTo",
+					"lastError",
+					"comments",
+					"createdAt",
+					"updatedAt"
+				]
+			},
+			"TelegramChat": {
+				"type": "object",
+				"properties": {
+					"id": {
+						"type": "string"
+					},
+					"name": {
+						"type": "string"
+					},
+					"type": {
+						"type": "string",
+						"description": "private, group, supergroup or channel."
+					}
+				},
+				"required": [
+					"id",
+					"name",
+					"type"
+				]
+			},
+			"NotifyDelivery": {
+				"type": "object",
+				"properties": {
+					"id": {
+						"type": "string"
+					},
+					"status": {
+						"type": "string",
+						"enum": [
+							"pending",
+							"sent",
+							"failed"
+						]
+					},
+					"attempts": {
+						"type": "integer"
+					},
+					"subject": {
+						"type": "string"
+					},
+					"mailbox": {
+						"type": "string"
+					},
+					"lastStatus": {
+						"type": [
+							"integer",
+							"null"
+						]
+					},
+					"lastError": {
+						"type": [
+							"string",
+							"null"
+						]
+					},
+					"createdAt": {
+						"type": "string"
+					},
+					"updatedAt": {
+						"type": "string"
+					}
+				},
+				"required": [
+					"id",
+					"status",
+					"attempts",
+					"createdAt",
+					"updatedAt"
+				]
+			},
+			"ForwardAddress": {
+				"type": "object",
+				"properties": {
+					"address": {
+						"type": "string"
+					},
+					"status": {
+						"type": "string",
+						"enum": [
+							"pending",
+							"verified"
+						]
+					},
+					"source": {
+						"type": "string",
+						"enum": [
+							"added",
+							"grandfathered"
+						]
+					},
+					"requestedAt": {
+						"type": "string"
+					},
+					"expiresAt": {
+						"type": [
+							"string",
+							"null"
+						]
+					},
+					"verifiedAt": {
+						"type": [
+							"string",
+							"null"
+						]
+					},
+					"requestedBy": {
+						"type": [
+							"string",
+							"null"
+						]
+					}
+				},
+				"required": [
+					"address",
+					"status",
+					"source",
+					"requestedAt"
+				]
+			},
+			"ForwardAddressRequest": {
+				"type": "object",
+				"properties": {
+					"address": {
+						"type": "string"
+					},
+					"status": {
+						"type": "string",
+						"enum": [
+							"pending",
+							"verified"
+						]
+					},
+					"confirmation_error": {
+						"type": "string",
+						"description": "Set when the confirmation email could not be sent."
+					}
+				},
+				"required": [
+					"address",
+					"status"
 				]
 			},
 			"Template": {
@@ -26177,7 +28508,8 @@
 					},
 					"approval_url": {
 						"type": "string",
-						"format": "uri"
+						"format": "uri",
+						"description": "Full link to the deployment's app (APP_URL or the recorded origin, else the host the request used). It opens the held message inside its conversation, where a person approves or rejects it, and can edit a single pending message."
 					},
 					"expires_at": {
 						"type": "string",
@@ -26321,10 +28653,29 @@
 											},
 											"type": {
 												"type": "string"
+											},
+											"disposition": {
+												"type": "string",
+												"enum": [
+													"attachment",
+													"inline"
+												]
+											},
+											"content_id": {
+												"type": [
+													"string",
+													"null"
+												],
+												"description": "For an inline part, the Content-ID the HTML shows as `cid:`."
+											},
+											"sig": {
+												"type": "string",
+												"description": "While the send can still go out: a signature that lets `GET /held/:mailbox/:id/:m/:a?sig=…` serve this part without a session, for the web app's sandboxed message frame. Expires within two days."
 											}
 										},
 										"additionalProperties": true
-									}
+									},
+									"description": "In order: the bytes of attachment `a` of message `m` are at `GET …/approvals/:id/messages/:m/attachments/:a`."
 								},
 								"send_at": {
 									"type": [
@@ -28415,7 +30766,7 @@
 				"type": "http",
 				"scheme": "bearer",
 				"bearerFormat": "ttk_<id>_<secret>",
-				"description": "API token. A token may carry scopes: mail:read, mail:send, mail:draft, mail:organize, mailboxes:manage, domains:manage, webhooks:manage, admin. Scopes only narrow; the effective permission is the intersection of the user's grant and the token's scopes. A token without scopes acts with the user's full access."
+				"description": "API token. A token may carry scopes: mail:read, mail:send, mail:draft, mail:organize, mailboxes:manage, domains:manage, webhooks:manage, forwarding:manage, admin. Scopes only narrow; the effective permission is the intersection of the user's grant and the token's scopes. A token without scopes acts with the user's full access."
 			},
 			"sessionCookie": {
 				"type": "apiKey",

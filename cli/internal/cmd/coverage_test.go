@@ -82,6 +82,7 @@ var operationCommands = map[string]string{
 	"approveSendApproval":  "approval approve",
 	"rejectSendApproval":   "approval reject",
 	"retrySendApproval":    "approval retry",
+	"getHeldAttachment":    "approval attachment",
 
 	// Branding
 	"getBranding":        "branding show",
@@ -259,6 +260,31 @@ var operationCommands = map[string]string{
 	"updateRule":   "rule update",
 	"deleteRule":   "rule delete",
 	"reorderRules": "rule reorder",
+	"previewRule":  "rule preview",
+	"testRule":     "rule test",
+	"listRuleRuns": "rule runs",
+
+	// Integrations
+	"listAdapters":             "adapter list",
+	"installAdapter":           "adapter install",
+	"removeAdapter":            "adapter remove",
+	"listConnections":          "connection list",
+	"createConnection":         "connection create",
+	"getConnection":            "connection show",
+	"updateConnection":         "connection update",
+	"deleteConnection":         "connection delete",
+	"testConnection":           "connection test",
+	"listConnectionDeliveries": "connection deliveries",
+	"retryConnectionDelivery":  "connection retry",
+	"adoptConnection":          "connection adopt",
+	"pairConnection":           "connection pair",
+	"listConnectionTickets":    "connection tickets",
+	"retryConnectionTicket":    "connection retry-ticket",
+
+	// Forward addresses
+	"listForwardAddresses": "forward-address list",
+	"addForwardAddress":    "forward-address add",
+	"removeForwardAddress": "forward-address remove",
 
 	// Scheduled sends
 	"listScheduledSends":  "schedule list",
@@ -352,6 +378,8 @@ var operationCommands = map[string]string{
 	"listWebhookDeliveries": "webhook deliveries",
 	"retryWebhookDelivery":  "webhook retry",
 	"listWebhookEvents":     "webhook events",
+	"getWebhookEngine":      "webhook engine",
+	"setWebhookEngine":      "webhook engine",
 }
 
 // operationExclusions are operations the CLI deliberately has no command for.
