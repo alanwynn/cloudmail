@@ -82,6 +82,7 @@ var operationCommands = map[string]string{
 	"approveSendApproval":  "approval approve",
 	"rejectSendApproval":   "approval reject",
 	"retrySendApproval":    "approval retry",
+	"getHeldAttachment":    "approval attachment",
 
 	// Branding
 	"getBranding":        "branding show",
@@ -259,6 +260,31 @@ var operationCommands = map[string]string{
 	"updateRule":   "rule update",
 	"deleteRule":   "rule delete",
 	"reorderRules": "rule reorder",
+	"previewRule":  "rule preview",
+	"testRule":     "rule test",
+	"listRuleRuns": "rule runs",
+
+	// Integrations
+	"listAdapters":             "adapter list",
+	"installAdapter":           "adapter install",
+	"removeAdapter":            "adapter remove",
+	"listConnections":          "connection list",
+	"createConnection":         "connection create",
+	"getConnection":            "connection show",
+	"updateConnection":         "connection update",
+	"deleteConnection":         "connection delete",
+	"testConnection":           "connection test",
+	"listConnectionDeliveries": "connection deliveries",
+	"retryConnectionDelivery":  "connection retry",
+	"adoptConnection":          "connection adopt",
+	"pairConnection":           "connection pair",
+	"listConnectionTickets":    "connection tickets",
+	"retryConnectionTicket":    "connection retry-ticket",
+
+	// Forward addresses
+	"listForwardAddresses": "forward-address list",
+	"addForwardAddress":    "forward-address add",
+	"removeForwardAddress": "forward-address remove",
 
 	// Scheduled sends
 	"listScheduledSends":  "schedule list",
@@ -352,6 +378,8 @@ var operationCommands = map[string]string{
 	"listWebhookDeliveries": "webhook deliveries",
 	"retryWebhookDelivery":  "webhook retry",
 	"listWebhookEvents":     "webhook events",
+	"getWebhookEngine":      "webhook engine",
+	"setWebhookEngine":      "webhook engine",
 }
 
 // operationExclusions are operations the CLI deliberately has no command for.
@@ -379,6 +407,8 @@ var operationExclusions = map[string]string{
 	"deleteFollowup":             "REST alias of cancelFollowup, which `followup cancel` calls",
 	"replaceWebhookFields":       "PUT alias of updateWebhook (PATCH), which `webhook update` calls",
 	"rsvpInvitation":             "the server requires a signed-in browser session (person_required)",
+	"sendUnconfirmedAgain":       "the server requires a signed-in browser session (person_required)",
+	"markUnconfirmedSent":        "the server requires a signed-in browser session (person_required)",
 	"getInvitationAnswer":        "the web invitation card's own state; `calendar get` shows the attendee statuses",
 	"suggestRecipients":          "address-field suggestions for the web composer; `contact list` and `contact directory` search the same data",
 }

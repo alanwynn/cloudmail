@@ -17,11 +17,14 @@ const SPAM_FOLDER_ID = Folders.SPAM;
 
 export const WEBHOOK_EVENT_TYPES = [
 	"message.received",
+	"message.reply_received",
 	"message.sent",
 	"message.delivery_failed",
+	"message.delivery_unconfirmed",
 	"message.bounced",
 	"message.opened",
 	"message.clicked",
+	"followup.due",
 	"deliverability.warning",
 	"usage.budget_exceeded",
 ] as const;
@@ -30,14 +33,26 @@ export type WebhookEventType = (typeof WEBHOOK_EVENT_TYPES)[number];
 
 export const WEBHOOK_EVENT_LABELS: Record<WebhookEventType, { label: string; hint: string }> = {
 	"message.received": { label: "Message received", hint: "Inbound mail was stored in a mailbox." },
+	"message.reply_received": {
+		label: "Reply received",
+		hint: "A reply to mail the mailbox sent arrived. Sent as well as Message received.",
+	},
 	"message.sent": { label: "Message sent", hint: "Email Service accepted an outgoing message." },
 	"message.delivery_failed": {
 		label: "Delivery failed",
 		hint: "The send was refused or failed before reaching the recipient's server.",
 	},
+	"message.delivery_unconfirmed": {
+		label: "Delivery not confirmed",
+		hint: "We don't know if it was sent. Don't send it again automatically.",
+	},
 	"message.bounced": { label: "Bounced", hint: "The recipient's server permanently rejected it." },
 	"message.opened": { label: "Opened", hint: "The tracking pixel was loaded." },
 	"message.clicked": { label: "Link clicked", hint: "A tracked link was followed." },
+	"followup.due": {
+		label: "Follow-up due",
+		hint: "A follow-up reminder on sent mail came due with no reply. Sent once, when the reminder fires.",
+	},
 	"deliverability.warning": {
 		label: "Deliverability warning",
 		hint: "A sending domain's spam complaint rate crossed 0.1%, or bulk sending was paused at 0.3%.",
@@ -47,6 +62,24 @@ export const WEBHOOK_EVENT_LABELS: Record<WebhookEventType, { label: string; hin
 		hint: "Projected Workers AI or Email Service cost for the month passed the admin's budget. Once per month per kind.",
 	},
 };
+
+/**
+ * An endpoint that hears of failed sends and not of unconfirmed ones. An
+ * unconfirmed send is not a failure, so such an endpoint is told nothing
+ * about it; settings point that out and offer to add the event.
+ */
+export function lacksUnconfirmedEvent(events: readonly WebhookEventType[]): boolean {
+	return events.includes("message.delivery_failed") && !events.includes("message.delivery_unconfirmed");
+}
+
+/** The same events with `message.delivery_unconfirmed` added, in the listed order. */
+export function withUnconfirmedEvent(events: readonly WebhookEventType[]): WebhookEventType[] {
+	return WEBHOOK_EVENT_TYPES.filter((type) => type === "message.delivery_unconfirmed" || events.includes(type));
+}
+
+/** Shown on an endpoint that {@link lacksUnconfirmedEvent}. */
+export const UNCONFIRMED_EVENT_HINT =
+	"This endpoint hears of failed sends, but not of sends we can't confirm.";
 
 export function isWebhookEventType(value: unknown): value is WebhookEventType {
 	return typeof value === "string" && (WEBHOOK_EVENT_TYPES as readonly string[]).includes(value);
@@ -59,8 +92,16 @@ export function isWebhookEventType(value: unknown): value is WebhookEventType {
  * provider gave up) are both "it never arrived", which is the question a
  * backend reacting to this wants answered. `soft_bounced` is deliberately not
  * mapped: it is a retry in progress, not an outcome.
+ *
+ * A send whose provider gave no clear answer is recorded as `provider_status`
+ * with the cause `unconfirmed`. It may or may not have gone out, so it is
+ * neither `message.sent` nor `message.delivery_failed`: a receiver that
+ * treated it as failed would send again and risk a second copy. Other
+ * `provider_status` rows (a provider state this app does not know) stay
+ * unmapped.
  */
-export function webhookTypeForLedgerEvent(eventType: string): WebhookEventType | null {
+export function webhookTypeForLedgerEvent(eventType: string, errorCause?: string | null): WebhookEventType | null {
+	if (eventType === "provider_status") return errorCause === "unconfirmed" ? "message.delivery_unconfirmed" : null;
 	switch (eventType) {
 		case "sent":
 			return "message.sent";
@@ -108,7 +149,7 @@ export interface WebhookEventDetail {
 }
 
 /** How inbound mail reached the mailbox. */
-export const INBOUND_VIA = ["direct", "alias", "group", "catch_all"] as const;
+export const INBOUND_VIA = ["direct", "alias", "group", "catch_all", "copy"] as const;
 export type InboundVia = (typeof INBOUND_VIA)[number];
 
 export interface WebhookPayload {
@@ -247,6 +288,20 @@ export async function inboundEventId(
 
 /** What {@link inboundEventId} returns, for checking a value that crossed an RPC. */
 export const INBOUND_EVENT_ID_RE = /^evt_recv_[0-9a-f]{32}$/;
+
+/**
+ * The `message.reply_received` event for the same message: its received
+ * event's id with another prefix, so it is as stable across retries and
+ * group copies.
+ */
+export function replyEventId(receivedEventId: string): string {
+	return receivedEventId.replace(/^evt_recv_/, "evt_reply_");
+}
+
+/** Which inbound event an outbox row's id is. */
+export function inboundEventType(eventId: string): "message.received" | "message.reply_received" {
+	return eventId.startsWith("evt_reply_") ? "message.reply_received" : "message.received";
+}
 
 export function isInboundVia(value: unknown): value is InboundVia {
 	return typeof value === "string" && (INBOUND_VIA as readonly string[]).includes(value);

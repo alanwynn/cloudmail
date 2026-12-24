@@ -9,6 +9,7 @@ import { sendEmail } from "./email-sender";
 import { MAILBOX_DATABASE_LIMIT_BYTES } from "../shared/mailbox-storage";
 import {
 	canServeInline,
+	storedPartHeaders,
 	storeAttachments,
 	attachmentKey,
 	rawMessageKey,
@@ -42,7 +43,9 @@ import {
 	INSTANCE_IDEMPOTENT_ROUTES,
 	MAILBOX_IDEMPOTENT_ROUTES,
 	mountIdempotency,
+	IDEMPOTENT_REPLAYED_HEADER,
 } from "./lib/idempotency";
+import { IDEMPOTENCY_TTL_MS } from "./lib/idempotency-store";
 import {
 	trackOutgoingHtml,
 	trackingBaseUrlFromRequest,
@@ -67,14 +70,31 @@ import {
 	mergeMailboxSettings,
 	parseStoredMailboxSettings,
 } from "../shared/mailbox-settings";
-import { decideAutoReply } from "../shared/auto-reply";
+import { automatedMailReason, autoReplySubject, decideAutoReply } from "../shared/auto-reply";
 import {
 	evaluateRules,
+	fieldsUsed,
+	ruleHeaderMap,
 	MAX_RULE_CLAUSES,
+	MAX_RULE_UNLESS,
 	MAX_RULE_VALUE_LENGTH,
 	MAX_RULES,
+	RULE_ACTION_TYPES,
+	RULE_FIELDS,
+	RULE_OPERATORS,
+	RULE_TRIGGERS,
+	isEventTrigger,
+	validateAction,
+	validateCondition,
+	validateTriggerActions,
+	type Rule,
 	type RuleOutcome,
 } from "../shared/rules";
+import { FORWARDED_HEADER } from "../shared/forwarding";
+import { normalizeForwardAddress } from "../shared/forward-addresses";
+import { notifyGrandfatheredForward, requestForwardConfirmation } from "./lib/forward-notice";
+import { adapterListed, adapterNotListedProblem, connectionActionKindProblem } from "../shared/adapters";
+import { normalizeMessageId } from "./lib/ticket-event";
 import {
 	describeDsnFailure,
 	extractOriginalMessageId,
@@ -111,6 +131,7 @@ import { agentInboxRoutes } from "./routes/agent-inboxes";
 import { forgetAgentInboxForMailbox } from "./lib/agent-inboxes";
 import { eventsRoutes } from "./routes/events";
 import { stateResponse } from "./lib/mailbox-state";
+import { UNCONFIRMED_SEND_NOTICE } from "../shared/send-errors";
 import { timed, timedMiddleware } from "./lib/server-timing";
 import { describeAuthority } from "./lib/token-authority";
 import {
@@ -139,6 +160,7 @@ import {
 	canDo,
 	deleteGrant,
 	getGrant,
+	hasTokenScope,
 	isAdmin,
 	isValidPrincipalId,
 	listGrants,
@@ -195,6 +217,8 @@ import { assessInboundTrust, computeSenderWarnings } from "./lib/inbound-trust";
 import { withMessageSecurity } from "./lib/message-security";
 import { serializeSenderWarnings } from "../shared/sender-warning-types";
 import { webhooks } from "./routes/webhooks";
+import { webhookStub } from "./lib/webhooks";
+import { connectionRoutes } from "./routes/connections";
 import { domainOfAddress, getZones, isDomainAllowed } from "./lib/zones";
 import { systemRoutes } from "./routes/system";
 import { routeInbound, routeTargets } from "./lib/inbound-routing";
@@ -210,8 +234,9 @@ import {
 
 // V2 Services - Templates, Sequences
 import * as templates from "./lib/templates";
+import { sendRuleTemplateReply } from "./lib/rule-reply";
 import * as sequences from "./lib/sequences";
-import { bodyAsHtml } from "../shared/plain-text-html";
+import { bodyAsHtml, storedBody } from "../shared/plain-text-html";
 import { MARKDOWN_MAX_CHARS, markdownToEmailHtml } from "../shared/markdown-email";
 import {
 	APP_NAME_MAX_LENGTH,
@@ -461,39 +486,18 @@ const BlockSenderBody = z.object({
  * delivery path, where nobody would see the failure.
  */
 const RuleConditionBody = z.object({
-	field: z.enum([
-		"from",
-		"to",
-		"cc",
-		"recipient",
-		"subject",
-		"body",
-		"has_attachment",
-	]),
-	operator: z.enum([
-		"contains",
-		"not_contains",
-		"equals",
-		"starts_with",
-		"ends_with",
-		"domain_is",
-		"is_true",
-	]),
+	field: z.enum(RULE_FIELDS as unknown as [string, ...string[]]),
+	operator: z.enum(RULE_OPERATORS as unknown as [string, ...string[]]),
 	value: z.string().max(MAX_RULE_VALUE_LENGTH).optional(),
+	name: z.string().max(100).optional(),
 });
 
 const RuleActionBody = z.object({
-	type: z.enum([
-		"move_to_folder",
-		"apply_label",
-		"mark_read",
-		"star",
-		"trash",
-		"set_priority",
-		"skip_auto_draft",
-	]),
-	value: z.string().max(200).optional(),
+	type: z.enum(RULE_ACTION_TYPES as unknown as [string, ...string[]]),
+	value: z.string().max(254).optional(),
 });
+
+const RuleTriggerBody = z.enum(RULE_TRIGGERS as unknown as [string, ...string[]]);
 
 const CreateRuleBody = z.object({
 	name: z.string().min(1).max(120),
@@ -502,6 +506,8 @@ const CreateRuleBody = z.object({
 	conditions: z.array(RuleConditionBody).min(1).max(MAX_RULE_CLAUSES),
 	actions: z.array(RuleActionBody).min(1).max(MAX_RULE_CLAUSES),
 	stop_processing: z.boolean().optional(),
+	trigger: RuleTriggerBody.optional(),
+	unless: z.array(RuleConditionBody).max(MAX_RULE_UNLESS).optional(),
 });
 
 const UpdateRuleBody = z.object({
@@ -511,7 +517,21 @@ const UpdateRuleBody = z.object({
 	conditions: z.array(RuleConditionBody).min(1).max(MAX_RULE_CLAUSES).optional(),
 	actions: z.array(RuleActionBody).min(1).max(MAX_RULE_CLAUSES).optional(),
 	stop_processing: z.boolean().optional(),
+	trigger: RuleTriggerBody.optional(),
+	unless: z.array(RuleConditionBody).max(MAX_RULE_UNLESS).optional(),
 });
+
+/** A rule to try without saving it. */
+const PreviewRuleBody = z.object({
+	match_type: z.enum(["all", "any"]).optional(),
+	conditions: z.array(RuleConditionBody).min(1).max(MAX_RULE_CLAUSES),
+	actions: z.array(RuleActionBody).max(MAX_RULE_CLAUSES).optional(),
+	trigger: RuleTriggerBody.optional(),
+	unless: z.array(RuleConditionBody).max(MAX_RULE_UNLESS).optional(),
+	limit: z.number().int().min(1).max(200).optional(),
+});
+
+const ForwardAddressBody = z.object({ address: z.string().min(3).max(254) });
 
 const ReorderRulesBody = z.object({
 	ids: z.array(z.string().min(1)).max(MAX_RULES),
@@ -782,6 +802,9 @@ app.on(
  */
 const requireSend = requireAnyCapability(["sendAs", "sendOnBehalf"]);
 
+/** The answer for a send whose provider gave no clear reply. Never worded as a failure. */
+const SEND_UNCONFIRMED = { error: UNCONFIRMED_SEND_NOTICE, code: "send_unconfirmed" };
+
 app.on(
 	["POST"],
 	[
@@ -817,7 +840,12 @@ app.on(
  */
 app.on(
 	["POST"],
-	"/api/v1/mailboxes/:mailboxId/scheduled-sends/:emailId/send-now",
+	[
+		"/api/v1/mailboxes/:mailboxId/scheduled-sends/:emailId/send-now",
+		// Deciding about a send whose outcome is not known is sending too.
+		"/api/v1/mailboxes/:mailboxId/scheduled-sends/:emailId/send-again",
+		"/api/v1/mailboxes/:mailboxId/scheduled-sends/:emailId/mark-sent",
+	],
 	requireSend,
 );
 
@@ -896,6 +924,8 @@ app.on(
 		"/api/v1/mailboxes/:mailboxId/rules",
 		"/api/v1/mailboxes/:mailboxId/rules/:ruleId",
 		"/api/v1/mailboxes/:mailboxId/rules/reorder",
+		"/api/v1/mailboxes/:mailboxId/rules/preview",
+		"/api/v1/mailboxes/:mailboxId/rules/:ruleId/test",
 		"/api/v1/mailboxes/:mailboxId/blocked-senders",
 		"/api/v1/mailboxes/:mailboxId/blocked-senders/:blockId",
 		"/api/v1/mailboxes/:mailboxId/allowed-senders",
@@ -927,6 +957,14 @@ app.on(
 		"/api/v1/mailboxes/:mailboxId/signatures",
 		"/api/v1/mailboxes/:mailboxId/signatures/:signatureId",
 	],
+	requireCapability("manageSettings"),
+);
+// A rule's history shows subjects and senders, like the rules that read them.
+app.on(["GET"], "/api/v1/mailboxes/:mailboxId/rules/:ruleId/runs", requireCapability("manageRules"));
+// Forward addresses decide where a mailbox's mail may be sent, like `forwarding.email`.
+app.on(
+	["GET", "POST", "DELETE"],
+	["/api/v1/mailboxes/:mailboxId/forward-addresses", "/api/v1/mailboxes/:mailboxId/forward-addresses/:address"],
 	requireCapability("manageSettings"),
 );
 // Open/click tracking toggles and the disclosure line. See ./routes/privacy.ts.
@@ -2105,15 +2143,70 @@ app.put("/api/v1/mailboxes/:mailboxId", async (c) => {
 	// inbox row's auto-draft switch and the settings screen each spread a
 	// snapshot for exactly that reason — and two concurrent saves each reverted
 	// the other's change. Patching server-side makes a partial update safe.
-	const merged = mergeMailboxSettings(
-		parseStoredMailboxSettings(await existing.json(), (problem) =>
-			console.warn(
-				`Settings for mailbox ${mailboxId} needed repair: ${problem}`,
-			),
+	const previous = parseStoredMailboxSettings(await existing.json(), (problem) =>
+		console.warn(
+			`Settings for mailbox ${mailboxId} needed repair: ${problem}`,
 		),
-		settings,
 	);
+	const merged = mergeMailboxSettings(previous, settings);
+
+	/**
+	 * A new forwarding address must confirm from its own inbox before mail
+	 * goes there (shared/forward-addresses.ts). The address forwarding used
+	 * before confirmation existed is kept first, once, so changing the
+	 * address cannot strand it. An API token needs `forwarding:manage` to set
+	 * a new address; that is refused before anything is written.
+	 */
+	const previousTarget = normalizeForwardAddress(previous.forwarding?.email);
+	const nextTarget = normalizeForwardAddress(merged.forwarding?.email);
+	const mailboxStub = c.env.MAILBOX.get(c.env.MAILBOX.idFromName(mailboxId)) as unknown as {
+		checkSettingsForward(a: string | null, active?: string | null): Promise<{ verified: boolean; grandfathered: string | null }>;
+		settleGrandfatherNotice(delivered: boolean): Promise<void>;
+		isForwardVerified(a: string): Promise<boolean>;
+		requestForwardAddress(a: string, by: string | null): Promise<{ address: string; token: string | null; status: string }>;
+	};
+	// Where mail will be forwarded after this save, as inbound mail decides it.
+	const activeTarget = merged.forwarding?.enabled ? nextTarget : null;
+	let needsConfirmation = false;
+	let keptNotice: string | null = null;
+	const targetChanged = Boolean(nextTarget && nextTarget !== previousTarget);
+	if (targetChanged || activeTarget) {
+		// Keeps the old address working. The one-time notice is due only while
+		// the kept address is the active forward (unchanged, or moved back to it).
+		try {
+			keptNotice = (await mailboxStub.checkSettingsForward(previousTarget, activeTarget)).grandfathered;
+		} catch (e) {
+			// Changing the address must keep the old one first; an unchanged forward only checks for the notice.
+			if (targetChanged) throw e;
+			console.error(`Forward notice check failed for ${mailboxId}:`, (e as Error).message);
+		}
+	}
+	if (targetChanged && nextTarget) {
+		if (!(await mailboxStub.isForwardVerified(nextTarget))) {
+			// No notice is claimed here: a claim needs the active forward to be the kept, confirmed address.
+			if (!hasTokenScope(c.var.principal, "forwarding:manage")) return c.json(FORWARDING_SCOPE_ERROR, 403);
+			needsConfirmation = true;
+		}
+	}
+
 	await c.env.BUCKET.put(key, JSON.stringify(merged));
+	if (keptNotice) {
+		c.executionCtx.waitUntil(
+			notifyGrandfatheredForward(c.env, { mailbox: mailboxId, target: keptNotice }, (d) => mailboxStub.settleGrandfatherNotice(d)),
+		);
+	}
+
+	let forwardingAddress: { address: string; status: string; confirmation_error?: string } | null = null;
+	if (needsConfirmation && nextTarget) {
+		forwardingAddress = await requestForwardConfirmation(
+			c.env,
+			mailboxStub,
+			mailboxId,
+			nextTarget,
+			c.var.principal.identity?.id ?? null,
+			(p) => c.executionCtx.waitUntil(p),
+		).catch((e) => ({ address: nextTarget, status: "pending", confirmation_error: (e as Error).message }));
+	}
 
 	/**
 	 * The highest-value write in the app: this body can carry `forwarding.email`,
@@ -2135,6 +2228,8 @@ app.put("/api/v1/mailboxes/:mailboxId", async (c) => {
 		name: mailboxId,
 		email: mailboxId,
 		settings: merged,
+		// Set when this save named a forwarding address that has to confirm first.
+		...(forwardingAddress ? { forwarding_address: forwardingAddress } : {}),
 	});
 });
 
@@ -2538,7 +2633,7 @@ app.post("/api/v1/mailboxes/:mailboxId/emails", async (c: AppContext) => {
 		id: messageId, subject, sender: fromEmail, recipient: toStr,
 		cc: cc ? (Array.isArray(cc) ? cc.join(", ") : cc).toLowerCase() : null,
 		bcc: bcc ? (Array.isArray(bcc) ? bcc.join(", ") : bcc).toLowerCase() : null,
-		date: new Date().toISOString(), body: html || text || "",
+		date: new Date().toISOString(), body: storedBody(html, text),
 		in_reply_to: in_reply_to || null, email_references: references ? JSON.stringify(references) : null,
 		thread_id: thread_id || in_reply_to || messageId, message_id: outgoingMessageId,
 		// Handed to the provider below, inside `waitUntil`; `recordDelivery`
@@ -2602,7 +2697,7 @@ app.post("/api/v1/mailboxes/:mailboxId/emails", async (c: AppContext) => {
 			})
 			.catch(async (e) => {
 				console.error("Deferred email delivery failed:", (e as Error).message);
-				await recordDelivery(stub, messageId, { thrown: e });
+				await recordDelivery(stub, messageId, { thrown: e, ...(bulk ? { ask: false } : {}) });
 				await noteProviderSuppression(c.env, [toStr, ...[cc, bcc].flat()].join(",").split(","), e);
 			}),
 	);
@@ -2766,7 +2861,7 @@ app.post("/api/v1/mailboxes/:mailboxId/drafts", async (c: AppContext) => {
 app.get("/api/v1/mailboxes/:mailboxId/emails/:id", async (c: AppContext) => {
 	const email = await c.var.mailboxStub.getEmailByRef(c.req.param("id")!);
 	if (!email) return c.json({ error: "Email not found" }, 404);
-	const [secured] = await withMessageSecurity(c.env, [email]);
+	const [secured] = await withMessageSecurity(c.env, [email], c.req.param("mailboxId")!);
 	return new Response(JSON.stringify(secured), {
 		headers: { "Content-Type": "application/json" },
 	});
@@ -2931,7 +3026,7 @@ app.get("/api/v1/mailboxes/:mailboxId/threads/:threadId", async (c: AppContext) 
 		c.req.param("threadId")!,
 		folder ? { folder } : {},
 	);
-	return c.json(await withMessageSecurity(c.env, emails));
+	return c.json(await withMessageSecurity(c.env, emails, c.req.param("mailboxId")!));
 });
 
 app.post("/api/v1/mailboxes/:mailboxId/threads/:threadId/read", async (c: AppContext) => {
@@ -3307,9 +3402,42 @@ app.put("/api/v1/mailboxes/:mailboxId/emails/:id/priority", async (c: AppContext
 
 // -- Scheduled send / undo send -------------------------------------
 
-app.get("/api/v1/mailboxes/:mailboxId/scheduled-sends", async (c: AppContext) =>
-	c.json(await c.var.mailboxStub.listScheduledSends()),
-);
+app.get("/api/v1/mailboxes/:mailboxId/scheduled-sends", async (c: AppContext) => {
+	// `?status=unconfirmed`: only the sends still waiting for a person, which
+	// is what the app's notice asks for. Without it, every entry, as before.
+	if (c.req.query("status") === "unconfirmed") return c.json(await c.var.mailboxStub.listUnconfirmedSends());
+	// `?status=failed`: only those given up on in the last week and not dealt with.
+	if (c.req.query("status") === "failed") return c.json(await c.var.mailboxStub.listFailedSends());
+	return c.json(await c.var.mailboxStub.listScheduledSends());
+});
+
+/**
+ * Remove the draft a queued message was written in.
+ *
+ * The draft goes now the message is safely queued, and only now: a failure to
+ * store the outgoing copy leaves the user's text where they can still find it.
+ * Scoped to the Drafts folder by the DO, so a send cannot be used to destroy a
+ * received message by passing its id. An unknown id reports false and is
+ * ignored: the draft having already been tidied up elsewhere is not a reason to
+ * fail a send that has happened.
+ *
+ * Never fatal. A transient RPC or SQL failure here must not turn a successful
+ * send into a 500: the composer would report a failed send for mail already on
+ * its way. The cost is a draft left in Drafts, which the user can see and
+ * discard. The answer (`superseded_draft`) says what happened either way.
+ */
+async function supersedeDraft(c: AppContext, messageId: string, draftId: string | null | undefined): Promise<boolean> {
+	let removed = false;
+	if (!draftId) return removed;
+	try {
+		const { deleted, attachmentKeys } = await c.var.mailboxStub.destroySupersededDraft(draftId);
+		removed = deleted > 0;
+		await deleteAttachmentBlobs(c.env.BUCKET, attachmentKeys);
+	} catch (e) {
+		console.error(`Queued ${messageId} but could not supersede draft ${draftId}:`, e);
+	}
+	return removed;
+}
 
 /**
  * Queue an outbound message for later delivery.
@@ -3331,8 +3459,8 @@ app.post("/api/v1/mailboxes/:mailboxId/scheduled-sends", async (c: AppContext) =
 	const schedule = ScheduleFieldsBody.parse(raw);
 	const { to, cc, bcc, from, subject, attachments, in_reply_to, references, thread_id } = body;
 	// `text` feeds the size check and the approval preview only. The row has one
-	// body column and delivery sends it as the HTML part, so a text part, given
-	// or rendered from Markdown, is not kept (the OpenAPI description says so).
+	// body column; delivery sends it as the HTML part and makes the text part
+	// from it, so one given here is not kept (the OpenAPI description says so).
 	const { html, text } = sendBodyParts(body);
 
 	/**
@@ -3368,6 +3496,23 @@ app.post("/api/v1/mailboxes/:mailboxId/scheduled-sends", async (c: AppContext) =
 		: Date.now() + schedule.delay_seconds! * 1000;
 	if (Number.isNaN(sendAtMs)) return c.json({ error: "Invalid 'send_at' timestamp" }, 400);
 
+	/**
+	 * A repeat of a request that queued the message and was then cut off, before
+	 * its answer could be kept for the repeat: the message is there, so it is
+	 * answered again and not queued a second time. Before the checks below: what
+	 * they say may have changed since, and the message is accepted.
+	 */
+	const repeatId = c.var.idempotentId;
+	const queued = repeatId ? await c.var.mailboxStub.queuedSend(repeatId) : null;
+	if (repeatId && queued && Date.now() - queued.queuedAt < IDEMPOTENCY_TTL_MS) {
+		if (queued.stopped) {
+			return c.json({ error: "This message was stopped before it was sent. To send it, send it again as a new message.", code: "send_cancelled" }, 409);
+		}
+		const superseded_draft = await supersedeDraft(c, repeatId, schedule.supersedes_draft_id);
+		c.header(IDEMPOTENT_REPLAYED_HEADER, "true");
+		return c.json({ id: repeatId, status: "scheduled", send_at: queued.sendAt, superseded_draft }, 201);
+	}
+
 	let toStr: string, fromEmail: string, fromDomain: string;
 	try {
 		({ toStr, fromEmail, fromDomain } = validateSender(
@@ -3390,7 +3535,7 @@ app.post("/api/v1/mailboxes/:mailboxId/scheduled-sends", async (c: AppContext) =
 		if (rejected) return c.json(rejected.body, rejected.status);
 	}
 
-	const { messageId, outgoingMessageId } = generateMessageId(fromDomain);
+	const { messageId, outgoingMessageId } = generateMessageId(fromDomain, queued ? undefined : repeatId);
 	const sendAtIso = new Date(sendAtMs).toISOString();
 
 	// Threading. A client can only tell us the immediate parent, but RFC 5322
@@ -3523,7 +3668,7 @@ app.post("/api/v1/mailboxes/:mailboxId/scheduled-sends", async (c: AppContext) =
 			cc: cc ? (Array.isArray(cc) ? cc.join(", ") : cc).toLowerCase() : null,
 			bcc: bcc ? (Array.isArray(bcc) ? bcc.join(", ") : bcc).toLowerCase() : null,
 			date: sendAtIso,
-			body: html || text || "",
+			body: storedBody(html, text),
 			in_reply_to: replyMsgId,
 			email_references:
 				replyReferences.length > 0 ? JSON.stringify(replyReferences) : null,
@@ -3574,45 +3719,17 @@ app.post("/api/v1/mailboxes/:mailboxId/scheduled-sends", async (c: AppContext) =
 	);
 
 	// Replying implies you've read the conversation, and that's true the moment
-	// you hit send — not whenever delivery happens to fire.
-	if (threadToMarkRead) await c.var.mailboxStub.markThreadRead(threadToMarkRead);
-
-	/**
-	 * The draft goes now the message is safely queued, and only now.
-	 *
-	 * After `createScheduledEmail`, so a failure to store the outgoing copy leaves
-	 * the user's text where they can still find it. Scoped to the Drafts folder by
-	 * the DO, so a send cannot be used to destroy a received message by passing
-	 * its id. An unknown id reports zero and is ignored — the draft having already
-	 * been tidied up elsewhere is not a reason to fail a send that has happened.
-	 */
-	let supersededDraft = false;
-	if (schedule.supersedes_draft_id) {
-		/**
-		 * Never fatal. The message is queued by this point, so a transient RPC or SQL
-		 * failure here must not turn a successful send into a 500: the composer would
-		 * report a failed send for mail already on its way, and the retry would queue
-		 * a duplicate — which is the entire bug this route exists to remove, arriving
-		 * from one step further along.
-		 *
-		 * The cost of swallowing it is a draft left in Drafts, which the user can see
-		 * and discard. The cost of surfacing it is a duplicate send. `superseded_draft`
-		 * reports what actually happened either way.
-		 */
+	// you hit send — not whenever delivery happens to fire. Never fatal, like the
+	// draft below: the message is queued.
+	if (threadToMarkRead) {
 		try {
-			const { deleted, attachmentKeys } =
-				await c.var.mailboxStub.destroySupersededDraft(
-					schedule.supersedes_draft_id,
-				);
-			supersededDraft = deleted > 0;
-			await deleteAttachmentBlobs(c.env.BUCKET, attachmentKeys);
+			await c.var.mailboxStub.markThreadRead(threadToMarkRead);
 		} catch (e) {
-			console.error(
-				`Queued ${messageId} but could not supersede draft ${schedule.supersedes_draft_id}:`,
-				e,
-			);
+			console.error(`Queued ${messageId} but could not mark its thread read:`, e);
 		}
 	}
+
+	const supersededDraft = await supersedeDraft(c, messageId, schedule.supersedes_draft_id);
 
 	return c.json(
 		{
@@ -3659,21 +3776,101 @@ app.post(
 			case "sent":
 				return c.json({ status: "sent" });
 			case "already":
+				// Settled meanwhile without a clear answer: not "already sent".
+				if (result.current === "unconfirmed") return c.json(SEND_UNCONFIRMED, 502);
+				// The web app reads "already" as "it is on its way". A message that
+				// was not sent (more than a day late, or out of attempts) must not
+				// be reported in those words.
+				if (result.current === "failed") {
+					return c.json({ error: "This message was not sent. The reason is shown with it.", code: "not_sent" }, 409);
+				}
 				return c.json({ error: `Cannot send — already ${result.current}` }, 409);
 			case "deferred":
 				return c.json({ error: result.error }, 503);
+			case "unconfirmed":
+				// Not "failed": it may have gone out, and a caller told it failed
+				// would send it again.
+				return c.json({ ...SEND_UNCONFIRMED, detail: result.error }, 502);
 			default:
+				// Final (in Drafts), or waiting in Scheduled for the next try: a caller
+				// that sends the message again in the second case sends it twice.
 				return c.json(
-					{
-						error: result.exhausted
-							? `Delivery failed and the message has been saved to Drafts: ${result.error}`
-							: `Delivery failed, and will be retried: ${result.error}`,
-					},
+					result.exhausted
+						? { error: `Delivery failed and the message has been saved to Drafts: ${result.error}`, code: "send_failed" }
+						: { error: `Delivery failed, and will be retried: ${result.error}`, code: "send_will_retry" },
 					502,
 				);
 		}
 	},
 );
+
+/**
+ * The two things a person can do about a send whose outcome is not known
+ * (`status: unconfirmed`): send it once more, or say it did arrive.
+ *
+ * For a signed-in person only; anything else gets 403 `person_required`:
+ * "the app never sends it again by itself" has to include programs acting
+ * through it. An agent sees the state in the scheduled-send
+ * list and in `message.delivery_unconfirmed`, and can write a new message
+ * through the normal path, with its normal approval.
+ */
+const UNCONFIRMED_PERSON_REQUIRED = {
+	error: "Only a signed-in person can decide what happens to a message that may or may not have been sent, not an API token or connected app.",
+	code: "person_required",
+};
+
+/**
+ * A signed-in person: a session of this app, a user signed in through
+ * Cloudflare Access, or local development. Named by what is allowed, so
+ * anything else is refused.
+ */
+function requirePersonForUnconfirmed(c: AppContext): Response | null {
+	const method = c.var.authMethod ?? c.var.principal.credential?.method ?? "access";
+	const person =
+		method === "session" ||
+		method === "dev" ||
+		(method === "access" && (c.var.principal.identity?.kind ?? c.var.accessIdentity?.kind) === "user");
+	return person ? null : c.json(UNCONFIRMED_PERSON_REQUIRED, 403);
+}
+
+/**
+ * Both actions name the state they were decided on: the attempt count the
+ * person's screen showed. If it has moved, someone else acted first.
+ */
+const UnconfirmedActionBody = z.object({ attempts: z.number().int().min(0).max(1000) }).strict();
+
+app.post("/api/v1/mailboxes/:mailboxId/scheduled-sends/:emailId/send-again", async (c: AppContext) => {
+	const refused = requirePersonForUnconfirmed(c);
+	if (refused) return refused;
+	const { attempts } = UnconfirmedActionBody.parse(await c.req.json().catch(() => ({})));
+	const result = await c.var.mailboxStub.sendUnconfirmedAgain(c.req.param("emailId")!, attempts);
+	if (!result) return c.json({ error: "Scheduled send not found" }, 404);
+	switch (result.status) {
+		case "sent":
+			return c.json({ status: "sent" });
+		case "already":
+			// Someone else acted first (another device, a second click).
+			return c.json({ error: "This message has already been dealt with.", code: "already_handled", status: result.current }, 409);
+		case "deferred":
+			return c.json({ error: result.error }, 503);
+		case "unconfirmed":
+			return c.json({ ...SEND_UNCONFIRMED, detail: result.error }, 502);
+		default:
+			return c.json({ error: `The message was not sent again: ${result.error}`, code: "send_refused" }, 502);
+	}
+});
+
+app.post("/api/v1/mailboxes/:mailboxId/scheduled-sends/:emailId/mark-sent", async (c: AppContext) => {
+	const refused = requirePersonForUnconfirmed(c);
+	if (refused) return refused;
+	const { attempts } = UnconfirmedActionBody.parse(await c.req.json().catch(() => ({})));
+	const result = await c.var.mailboxStub.markUnconfirmedSent(c.req.param("emailId")!, attempts);
+	if (!result) return c.json({ error: "Scheduled send not found" }, 404);
+	if (result.status === "already") {
+		return c.json({ error: "This message has already been dealt with.", code: "already_handled", status: result.current }, 409);
+	}
+	return c.json({ status: "sent" });
+});
 
 // -- Blocked senders ------------------------------------------------
 
@@ -3902,13 +4099,70 @@ app.get("/api/v1/mailboxes/:mailboxId/rules", async (c: AppContext) =>
 	c.json(await c.var.mailboxStub.getRules()),
 );
 
+/**
+ * Where a rule's job actions point must be allowed now: a forward address
+ * this mailbox has confirmed, and a copy target that is another mailbox here
+ * the caller can read. Checked again when the job runs.
+ */
+async function ruleTargetProblem(c: AppContext, actions: readonly { type: string; value?: string }[]): Promise<Response | null> {
+	const mailboxId = c.req.param("mailboxId")!;
+	for (const action of actions) {
+		const target = (action.value ?? "").trim().toLowerCase();
+		if (action.type === "forward") {
+			if (!(await (c.var.mailboxStub as any).isForwardVerified(target))) {
+				return c.json(
+					{
+						error: `${target} is not a confirmed forward address of this mailbox. Add it (POST /forward-addresses) and confirm it from its inbox first.`,
+						code: "forward_unverified",
+					},
+					422,
+				);
+			}
+		} else if (action.type === "reply_with_template") {
+			if (!(await templates.getTemplate(c.env.BUCKET, target))) {
+				return c.json({ error: `There is no template "${target}". Create it first (POST /templates).`, code: "template_not_found" }, 422);
+			}
+		} else if (action.type === "notify" || action.type === "create_ticket") {
+			const connection = await webhookStub(c.env)?.getConnection(target).catch(() => null);
+			if (!connection || (connection.mailboxes !== null && !connection.mailboxes.includes(mailboxId))) {
+				return c.json({ error: `${target} is not a connection that covers this mailbox.`, code: "connection_invalid" }, 422);
+			}
+			const kindProblem = connectionActionKindProblem(action.type, connection.adapter);
+			if (kindProblem) return c.json({ error: kindProblem, code: "connection_kind" }, 422);
+			if (!adapterListed(connection.adapter, c.env)) {
+				return c.json({ error: adapterNotListedProblem(connection.adapter), code: "adapter_not_listed" }, 422);
+			}
+		} else if (action.type === "copy_to_mailbox") {
+			const exists = target !== mailboxId && (await c.env.BUCKET.head(`mailboxes/${target}.json`)) !== null;
+			if (!exists || !canDo(c.var.principal, target, "read")) {
+				return c.json({ error: `${target} is not another mailbox here that you can read.`, code: "copy_target_invalid" }, 422);
+			}
+		}
+	}
+	return null;
+}
+
+/**
+ * A storage-layer limit error. Over Durable Object RPC an error keeps its
+ * message but not its class or name, so the message is checked too.
+ */
+function isRuleLimitError(e: unknown): boolean {
+	const err = e as Error;
+	return err?.name === "RuleLimitError" || /can only notify|at most/i.test(err?.message ?? "");
+}
+
 app.post("/api/v1/mailboxes/:mailboxId/rules", async (c: AppContext) => {
 	const body = CreateRuleBody.parse(await c.req.json());
+	const pairing = validateTriggerActions(body.trigger as Parameters<typeof validateTriggerActions>[0], body.actions);
+	if (pairing) return c.json({ error: pairing, code: "event_rule_actions" }, 422);
+	const problem = await ruleTargetProblem(c, body.actions);
+	if (problem) return problem;
 	try {
-		return c.json(await c.var.mailboxStub.createRule(body), 201);
+		return c.json(await c.var.mailboxStub.createRule(body as never), 201);
 	} catch (e) {
-		if ((e as Error).name === "RuleLimitError") {
-			return c.json({ error: (e as Error).message }, 422);
+		if (isRuleLimitError(e)) {
+			const pairing = /can only notify/i.test((e as Error).message ?? "");
+			return c.json({ error: (e as Error).message, ...(pairing ? { code: "event_rule_actions" } : {}) }, 422);
 		}
 		throw e;
 	}
@@ -3916,12 +4170,22 @@ app.post("/api/v1/mailboxes/:mailboxId/rules", async (c: AppContext) => {
 
 app.put("/api/v1/mailboxes/:mailboxId/rules/:ruleId", async (c: AppContext) => {
 	const body = UpdateRuleBody.parse(await c.req.json());
+	if (body.trigger !== undefined && body.actions) {
+		const pairing = validateTriggerActions(body.trigger as Parameters<typeof validateTriggerActions>[0], body.actions);
+		if (pairing) return c.json({ error: pairing, code: "event_rule_actions" }, 422);
+	}
+	if (body.actions) {
+		const problem = await ruleTargetProblem(c, body.actions);
+		if (problem) return problem;
+	}
 	try {
-		const rule = await c.var.mailboxStub.updateRule(c.req.param("ruleId")!, body);
+		const rule = await c.var.mailboxStub.updateRule(c.req.param("ruleId")!, body as never);
 		return rule ? c.json(rule) : c.json({ error: "Rule not found" }, 404);
 	} catch (e) {
-		if ((e as Error).name === "RuleLimitError") {
-			return c.json({ error: (e as Error).message }, 422);
+		if (isRuleLimitError(e)) {
+			// A new trigger with the rule's old actions is refused in storage: same code as here.
+			const pairing = /can only notify/i.test((e as Error).message ?? "");
+			return c.json({ error: (e as Error).message, ...(pairing ? { code: "event_rule_actions" } : {}) }, 422);
 		}
 		throw e;
 	}
@@ -3937,6 +4201,115 @@ app.post("/api/v1/mailboxes/:mailboxId/rules/reorder", async (c: AppContext) => 
 	const { ids } = ReorderRulesBody.parse(await c.req.json());
 	const updated = await c.var.mailboxStub.reorderRules(ids);
 	return c.json({ updated });
+});
+
+/** Try a rule on the newest stored mail without saving it. Nothing is changed or sent. */
+app.post("/api/v1/mailboxes/:mailboxId/rules/preview", async (c: AppContext) => {
+	const body = PreviewRuleBody.parse(await c.req.json());
+	const rule = {
+		id: "preview",
+		name: "Preview",
+		enabled: true,
+		sort_order: 0,
+		match_type: body.match_type ?? "all",
+		conditions: body.conditions,
+		actions: body.actions ?? [],
+		stop_processing: false,
+		trigger: body.trigger ?? "received",
+		unless: body.unless ?? [],
+	} as Rule;
+	for (const condition of [...rule.conditions, ...(rule.unless ?? [])]) {
+		const problem = validateCondition(condition);
+		if (problem) return c.json({ error: problem, code: "invalid_condition" }, 422);
+	}
+	for (const action of rule.actions) {
+		const problem = validateAction(action);
+		if (problem) return c.json({ error: problem, code: "invalid_action" }, 422);
+	}
+	const pairing = validateTriggerActions(rule.trigger, rule.actions);
+	if (pairing) return c.json({ error: pairing, code: "invalid_action" }, 422);
+	// The same target checks as saving, so a preview never shows a forward or copy that could not happen.
+	const targetProblem = await ruleTargetProblem(c, rule.actions);
+	if (targetProblem) return targetProblem;
+	return c.json(await (c.var.mailboxStub as any).previewRule(rule, body.limit));
+});
+
+/** Why a saved rule does, or does not, match one stored message. */
+app.post("/api/v1/mailboxes/:mailboxId/rules/:ruleId/test", async (c: AppContext) => {
+	const { email_id } = z.object({ email_id: z.string().min(1).max(200) }).parse(await c.req.json());
+	const result = await (c.var.mailboxStub as any).testRule(c.req.param("ruleId")!, email_id);
+	return result ? c.json(result) : c.json({ error: "Rule or message not found" }, 404);
+});
+
+/** The messages a rule matched lately, newest first. */
+app.get("/api/v1/mailboxes/:mailboxId/rules/:ruleId/runs", async (c: AppContext) => {
+	const limit = Number(c.req.query("limit") ?? 50);
+	const runs = await (c.var.mailboxStub as any).listRuleRuns(c.req.param("ruleId")!, Number.isFinite(limit) ? limit : 50);
+	return runs ? c.json(runs) : c.json({ error: "Rule not found" }, 404);
+});
+
+// -- Forward addresses ----------------------------------------------
+//
+// Where a mailbox may forward mail: each address confirms from its own inbox
+// before anything is sent there (shared/forward-addresses.ts). Adding one with
+// an API token needs `forwarding:manage`; the mailbox's people are told about
+// every new and confirmed address.
+
+/** A credential that may add forward addresses: a person, or a token given `forwarding:manage`. */
+function mayAddForwardAddress(c: AppContext): boolean {
+	return hasTokenScope(c.var.principal, "forwarding:manage");
+}
+
+const FORWARDING_SCOPE_ERROR = {
+	error: "Adding a forward address with an API token needs the forwarding:manage scope. A signed-in person can add one in the mailbox's settings.",
+	code: "forwarding_scope_required",
+};
+
+app.get("/api/v1/mailboxes/:mailboxId/forward-addresses", async (c: AppContext) =>
+	c.json(await (c.var.mailboxStub as any).listForwardAddresses()),
+);
+
+app.post("/api/v1/mailboxes/:mailboxId/forward-addresses", async (c: AppContext) => {
+	const { address } = ForwardAddressBody.parse(await c.req.json());
+	if (!mayAddForwardAddress(c)) return c.json(FORWARDING_SCOPE_ERROR, 403);
+	const mailboxId = c.req.param("mailboxId")!;
+	try {
+		const result = await requestForwardConfirmation(
+			c.env,
+			c.var.mailboxStub as any,
+			mailboxId,
+			address,
+			c.var.principal.identity?.id ?? null,
+			(p) => c.executionCtx.waitUntil(p),
+		);
+		await recordAuditDeferred(c, {
+			action: "mailbox.forward_address.add",
+			actor: c.var.principal.identity?.id ?? null,
+			actorRole: auditActorRole(c.var.principal, mailboxId),
+			mailboxId,
+			detail: { status: result.status },
+		});
+		return c.json(result, result.status === "verified" ? 200 : 202);
+	} catch (e) {
+		if ((e as Error).name === "ForwardAddressError" || /Not an email address|at most/.test((e as Error).message)) {
+			return c.json({ error: (e as Error).message, code: "invalid_forward_address" }, 422);
+		}
+		throw e;
+	}
+});
+
+app.delete("/api/v1/mailboxes/:mailboxId/forward-addresses/:address", async (c: AppContext) => {
+	const mailboxId = c.req.param("mailboxId")!;
+	const removed = await (c.var.mailboxStub as any).removeForwardAddress(c.req.param("address")!);
+	if (!removed) return c.json({ error: "Forward address not found" }, 404);
+	await recordAuditDeferred(c, {
+		action: "mailbox.forward_address.remove",
+		actor: c.var.principal.identity?.id ?? null,
+		actorRole: auditActorRole(c.var.principal, mailboxId),
+		mailboxId,
+		detail: {},
+	});
+	return c.body(null, 204);
 });
 
 // -- Muted conversations --------------------------------------------
@@ -3990,8 +4363,7 @@ app.get("/api/v1/mailboxes/:mailboxId/emails/:emailId/attachments/:attachmentId"
 		);
 	}
 
-	const headers = new Headers();
-	headers.set("Content-Type", attachment.mimetype);
+	const headers = storedPartHeaders(attachment.mimetype);
 
 	// The same URL backs three things: the download link, the `cid:` images
 	// rewritten into the message body, and the preview overlay. Only the first
@@ -4024,10 +4396,6 @@ app.get("/api/v1/mailboxes/:mailboxId/emails/:emailId/attachments/:attachmentId"
 	// id. `private` rather than `public` so a shared cache cannot serve one
 	// mailbox's attachment to another caller.
 	headers.set("Cache-Control", "private, max-age=31536000, immutable");
-	// Belt and braces alongside the allowlist above: even for a type we agreed to
-	// serve inline, the browser must honour the declared `Content-Type` rather
-	// than sniffing the bytes and deciding a `text/plain` part is really HTML.
-	headers.set("X-Content-Type-Options", "nosniff");
 
 	// Range, If-Range and If-None-Match, so media seeking, PDF viewers and
 	// resumed downloads read only what they need; see `serveR2Object`. The
@@ -4210,8 +4578,8 @@ interface InboundDelivery {
 	bccRecipients: string[];
 	/** The recipient address that routed here (the group's own, for a group). */
 	deliveredTo: string;
-	/** How it routed here; group copies skip the vacation auto-reply. */
-	via: "direct" | "alias" | "catch_all" | "group";
+	/** How it routed here; group copies and rule copies skip the vacation auto-reply. */
+	via: "direct" | "alias" | "catch_all" | "group" | "copy";
 	/** The `message.received` event id, shared by every copy (see `inboundEventId`). */
 	eventId: string;
 }
@@ -4394,6 +4762,8 @@ async function deliverToMailbox(mailboxId: string, input: InboundDelivery) {
 	 * running rules over it would let a rule pull it back out.
 	 */
 	let ruleOutcome: RuleOutcome | null = null;
+	/** Which rules matched and what each asked for, for the rule's history. */
+	let ruleRuns: { ruleId: string; actions: string[] }[] = [];
 	let threadMuted = false;
 	let spamVerdict: SpamVerdict | null = null;
 
@@ -4408,18 +4778,75 @@ async function deliverToMailbox(mailboxId: string, input: InboundDelivery) {
 		}
 
 		try {
-			const activeRules = await stub.getEnabledRules();
+			// Rules on events about sent mail never run on incoming mail; leave them
+			// out so their conditions cost incoming mail nothing.
+			const activeRules = ((await stub.getEnabledRules()) as Rule[]).filter((rule) => !isEventTrigger(rule.trigger));
 			if (activeRules.length > 0) {
-				ruleOutcome = evaluateRules(activeRules, {
+				// Lookups only the rules that read them pay for.
+				const used = fieldsUsed(activeRules as Rule[]);
+				const headerList = parsedEmail.headers ?? [];
+				const headers = ruleHeaderMap(headerList);
+				const reason = automatedMailReason(
+					headerList.map((h) => h.key ?? ""),
+					(key) => headers[key],
+				);
+				const replyToSent =
+					used.has("reply_to_sent") && ancestorIds.length > 0
+						? await (stub as unknown as { isReplyToSent(c: string[]): Promise<boolean> }).isReplyToSent(ancestorIds).catch(() => false)
+						: false;
+				const senderKnown = used.has("sender_known") && senderAddress ? await (stub as any).hasSentTo(senderAddress).catch(() => false) : false;
+				let spam = false;
+				if (used.has("spam")) {
+					try {
+						spam = classifySpam({
+							from: senderAddress,
+							fromName: parsedEmail.from?.name ?? null,
+							replyTo: parsedEmail.replyTo?.[0]?.address ?? null,
+							subject: parsedEmail.subject ?? null,
+							body: parsedEmail.text || parsedEmail.html || null,
+							auth: trust.auth,
+							attachmentNames: attachmentData.filter((att) => att.disposition !== "inline").map((att) => att.filename),
+							inKnownThread,
+							isKnownCorrespondent: senderKnown,
+						}).isSpam;
+					} catch {
+						spam = false;
+					}
+				}
+				ruleOutcome = evaluateRules(activeRules as Rule[], {
 					from: senderAddress,
+					fromName: parsedEmail.from?.name ?? null,
 					to: allRecipients,
 					cc: ccRecipients,
+					deliveredTo: route.deliveredTo,
 					subject: parsedEmail.subject || "",
 					body: parsedEmail.text || parsedEmail.html || "",
 					hasAttachment: (parsedEmail.attachments ?? []).some(
 						(att) => (att.disposition || "attachment") !== "inline",
 					),
+					attachments: attachmentData
+						.filter((att) => att.disposition !== "inline")
+						.map((att) => ({ name: att.filename, type: (att.mimetype ?? "").toLowerCase() })),
+					headers,
+					sizeBytes: rawEmail.byteLength,
+					isList: reason === "mailing_list" || "list-id" in headers,
+					automated: reason === "automated" || reason === "bulk",
+					isReply: ancestorIds.length > 0,
+					replyToSent,
+					auth: trust.authenticated ? "pass" : trust.failed ? "fail" : "none",
+					spam,
+					senderKnown,
 				});
+				// A copy delivered by a rule does not copy again: one hop only, so
+				// two mailboxes copying to each other cannot loop.
+				if (input.via === "copy") ruleOutcome.jobs = ruleOutcome.jobs.filter((job) => job.type !== "copy_to_mailbox");
+				const byId = new Map((activeRules as Rule[]).map((rule) => [rule.id, rule]));
+				ruleRuns = ruleOutcome.matchedRuleIds.map((ruleId) => ({
+					ruleId,
+					actions: (byId.get(ruleId)?.actions ?? []).map((a) =>
+						a.type === "forward" || a.type === "copy_to_mailbox" ? `${a.type}:${a.value ?? ""}` : a.type,
+					),
+				}));
 
 				/**
 				 * A rule's destination is checked before it is used.
@@ -4583,9 +5010,49 @@ async function deliverToMailbox(mailboxId: string, input: InboundDelivery) {
 		rawMessageKey(messageId),
 		...attachmentData.filter((a) => !a.blocked).map((a) => attachmentKey(messageId, a.id, a.filename)),
 	];
+	/**
+	 * Forwards a rule decided on, recorded with the message and run by the
+	 * mailbox after the insert. Refused here, with the mailbox forward's loop
+	 * guards: mail whose authentication failed (it would relay a forgery), mail
+	 * forwarded once already, mail filed as spam or binned, and targets on this
+	 * deployment (a copy, not a forward, is the way to reach those).
+	 */
+	const forwardedBefore = (parsedEmail.headers ?? []).some((h) => (h.key ?? "").toLowerCase() === FORWARDED_HEADER.toLowerCase());
+	// Notifications through an integration: not for mail filed as spam or binned,
+	// nor for mail whose sender authentication failed (a card would show a forged
+	// sender with no warning).
+	const notifyJobs = (ruleOutcome?.jobs ?? [])
+		.filter((job) => job.type === "notify" && !trust.failed && targetFolder !== Folders.SPAM && targetFolder !== Folders.TRASH)
+		.map((job) => ({ kind: "notify" as const, target: job.target, ruleId: job.ruleId }));
+	// Tickets: the same refusals as notifications. The address that routed the
+	// message here goes with it, so a group's copies make one ticket. Mail with no
+	// Message-ID also takes its received event id, which every copy shares.
+	const receivedId = normalizeMessageId(inboundMessageId) ? null : input.eventId;
+	const ticketJobs = (ruleOutcome?.jobs ?? [])
+		.filter((job) => job.type === "create_ticket" && !trust.failed && targetFolder !== Folders.SPAM && targetFolder !== Folders.TRASH)
+		.map((job) => ({ kind: "ticket" as const, target: job.target, ruleId: job.ruleId, deliveredTo: route.deliveredTo, receivedId }));
+	const ruleJobs = [...(ruleOutcome?.jobs ?? [])
+		.filter((job) => job.type === "forward")
+		.filter((job) => {
+			const refusal = trust.failed
+				? "sender authentication failed"
+				: forwardedBefore
+					? "already forwarded once"
+					: targetFolder === Folders.SPAM || targetFolder === Folders.TRASH
+						? `filed to ${targetFolder}`
+						: job.target === mailboxId || localMailboxes.includes(job.target)
+							? "the address is a mailbox here; use copy_to_mailbox"
+							: null;
+			if (refusal) console.log(`Rule ${job.ruleId} for ${mailboxId}: not forwarding to ${job.target}: ${refusal}`);
+			return refusal === null;
+		})
+		.map((job) => ({ kind: "forward" as const, target: job.target, ruleId: job.ruleId })), ...notifyJobs, ...ticketJobs];
+
+	// Whether the `message.received` event needs sending now; see below.
+	let eventPending = true;
 	try {
 	await env.BUCKET.put(rawMessageKey(messageId), rawEmail);
-	await stub.createEmail(targetFolder, {
+	const stored = await stub.createEmail(targetFolder, {
 		id: messageId, subject: parsedEmail.subject || "",
 		sender: (parsedEmail.from?.address || "").toLowerCase(), recipient: allRecipients.join(", "),
 		cc: ccRecipients.join(", ") || null, bcc: bccRecipients.join(", ") || null,
@@ -4611,7 +5078,11 @@ async function deliverToMailbox(mailboxId: string, input: InboundDelivery) {
 	// The `message.received` event, stored with the row. Not for blocked
 	// senders: the user asked never to see them. Other spam is sent, flagged
 	// `spam: true`, so receivers can filter.
-	senderBlocked ? undefined : { eventId: input.eventId, mailbox: mailboxId, deliveredTo: route.deliveredTo, via: input.via });
+	senderBlocked ? undefined : { eventId: input.eventId, mailbox: mailboxId, deliveredTo: route.deliveredTo, via: input.via },
+	ruleRuns.length > 0 || ruleJobs.length > 0 ? { jobs: ruleJobs, runs: ruleRuns } : undefined);
+	// False when nothing on the deployment listens to mailbox events (no
+	// webhook endpoint, no stream client): the request below is then skipped.
+	eventPending = (stored as { eventPending?: boolean } | undefined)?.eventPending !== false;
 	} catch (e) {
 		/**
 		 * The blobs are under this attempt's fresh row id, and a retry mints a
@@ -4658,6 +5129,39 @@ async function deliverToMailbox(mailboxId: string, input: InboundDelivery) {
 		}
 	}
 
+	// A rule that mutes the conversation: later replies are archived, read.
+	if (ruleOutcome?.muteThread) {
+		await stub.muteThread(threadId).catch((e: unknown) =>
+			console.error(`Muting thread for a rule failed for ${mailboxId}:`, (e as Error).message),
+		);
+	}
+
+	/**
+	 * Copies a rule asked for into other mailboxes on this deployment, as if
+	 * the message had been sent to each: their own rules, labels and events
+	 * apply, with `via: "copy"`. One hop only (a copy does not copy again),
+	 * and never for mail filed as spam or binned. Best effort: a failed copy is logged and does not fail this delivery,
+	 * because a retry would stop at this mailbox's duplicate check before it
+	 * reached the copy again.
+	 */
+	if (!licenceLocked && ruleOutcome && input.via !== "copy" && targetFolder !== Folders.SPAM && targetFolder !== Folders.TRASH) {
+		for (const job of ruleOutcome.jobs) {
+			if (job.type !== "copy_to_mailbox") continue;
+			if (job.target === mailboxId || !localMailboxes.includes(job.target)) {
+				console.log(`Rule ${job.ruleId} for ${mailboxId}: not copying to ${job.target}: not another mailbox here`);
+				continue;
+			}
+			try {
+				// Its own event id, stable across retries, so a webhook covering both
+				// mailboxes hears about the copy too (event ids are deduplicated).
+				const copyEventId = await inboundEventId(job.target, `${input.eventId}:copy`, rawEmail as Uint8Array<ArrayBuffer>);
+				await deliverToMailbox(job.target, { ...input, via: "copy", eventId: copyEventId });
+			} catch (e) {
+				console.error(`Rule ${job.ruleId}: copy from ${mailboxId} to ${job.target} failed:`, (e as Error).message);
+			}
+		}
+	}
+
 	if (licenceLocked) console.log(`Licence required: stored ${messageId} for ${mailboxId}; app features skipped.`);
 
 	// Auto-labels and the Screener verdict, queued for the mailbox alarm's
@@ -4687,7 +5191,7 @@ async function deliverToMailbox(mailboxId: string, input: InboundDelivery) {
 	// is lost, the mailbox alarm sends it a minute later. Background and never
 	// throws, so it cannot re-run this handler. While the licence is locked the
 	// event waits in the mailbox until it is lifted.
-	if (!licenceLocked && !senderBlocked) {
+	if (!licenceLocked && !senderBlocked && eventPending) {
 		ctx.waitUntil(stub.forwardInboundEvent(messageId).catch(() => {}));
 	}
 
@@ -4843,10 +5347,37 @@ async function deliverToMailbox(mailboxId: string, input: InboundDelivery) {
 		);
 	}
 
+	/**
+	 * The forward address must be confirmed from the address itself (see
+	 * shared/forward-addresses.ts). A forward set before confirmation existed
+	 * is kept, as confirmed, and the mailbox's people are told that one time.
+	 */
+	let forwardConfirmed = false;
+	if (forwardDecision.target && !trust.failed) {
+		try {
+			const forwardStub = stub as unknown as {
+				checkSettingsForward(a: string | null): Promise<{ verified: boolean; grandfathered: string | null }>;
+				settleGrandfatherNotice(delivered: boolean): Promise<void>;
+			};
+			const check = await forwardStub.checkSettingsForward(forwardDecision.target);
+			forwardConfirmed = check.verified;
+			// A forward kept from before: tell the mailbox's people, once.
+			if (check.grandfathered) {
+				ctx.waitUntil(
+					notifyGrandfatheredForward(env, { mailbox: mailboxId, target: check.grandfathered }, (d) => forwardStub.settleGrandfatherNotice(d)),
+				);
+			}
+		} catch (e) {
+			console.error(`Forward address check failed for ${mailboxId}:`, (e as Error).message);
+		}
+	}
+
 	// Not for mail whose authentication failed: forwarding it relays a forgery
 	// under this mailbox's name to someone who trusts this mailbox.
 	if (forwardDecision.target && trust.failed) {
 		console.log(`Not forwarding message for ${mailboxId}: sender authentication failed`);
+	} else if (forwardDecision.target && !forwardConfirmed) {
+		console.log(`Not forwarding message for ${mailboxId}: ${forwardDecision.target} has not confirmed forwarding`);
 	} else if (forwardDecision.target) {
 		const target = forwardDecision.target;
 		ctx.waitUntil(
@@ -4884,19 +5415,28 @@ async function deliverToMailbox(mailboxId: string, input: InboundDelivery) {
 	 * would draw an "I'm away" from every member on leave, each naming a
 	 * member address the sender never wrote to.
 	 */
-	if (!threadMuted && !ruleOutcome?.folder && input.via !== "group") {
+	if (!threadMuted && !ruleOutcome?.folder && input.via !== "group" && input.via !== "copy") {
 		const headerFor = (key: string) =>
 			(parsedEmail.headers ?? []).find(
 				(h) => (h.key ?? "").toLowerCase() === key,
 			)?.value ?? undefined;
 
+		const replySettings = mailboxSettings.autoReply;
+		// Only asked when the audience depends on it, so the common case costs nothing.
+		const audienceKnown = replySettings.enabled && (replySettings.audience === "known" || replySettings.knownSendersOnly);
+		const senderKnown = audienceKnown && senderAddress ? await (stub as any).hasSentTo(senderAddress).catch(() => false) : false;
 		const autoReply = decideAutoReply({
-			settings: mailboxSettings.autoReply,
+			settings: replySettings,
 			mailboxId,
 			sender: senderAddress,
 			headerKeys: (parsedEmail.headers ?? []).map((h) => h.key ?? ""),
 			header: headerFor,
 			localMailboxes,
+			envelopeSender: event.from ?? null,
+			recipients: [...allRecipients, ...ccRecipients],
+			ownAddresses: [mailboxId, route.deliveredTo],
+			senderKnown,
+			ownDomains: [...new Set([...getZones(env).map((z) => z.domain), domainOfAddress(mailboxId)])],
 		});
 
 		if (autoReply.skip && autoReply.skip !== "disabled") {
@@ -4923,11 +5463,13 @@ async function deliverToMailbox(mailboxId: string, input: InboundDelivery) {
 						return;
 					}
 
-					const message = settings.message.trim();
+					const message = (autoReply.message ?? settings.message).trim();
 					const autoReplyHeaders: Record<string, string> = {
 						"Auto-Submitted": "auto-replied",
 						"X-Auto-Response-Suppress": "All",
-						...(inboundMessageId ? { "In-Reply-To": `<${inboundMessageId}>` } : {}),
+						// Older mail systems read this instead of Auto-Submitted.
+						Precedence: "auto_reply",
+						...(inboundMessageId ? { "In-Reply-To": `<${inboundMessageId}>`, References: `<${inboundMessageId}>` } : {}),
 					};
 					// Automated mail: any suppression (an unsubscribe included) stops
 					// it, and it counts against the mailbox's caps.
@@ -4964,6 +5506,63 @@ async function deliverToMailbox(mailboxId: string, input: InboundDelivery) {
 						`Auto-reply to ${target} failed for ${mailboxId}:`,
 						(e as Error).message,
 					),
+				),
+			);
+		}
+	}
+
+	/**
+	 * A rule's template reply (`reply_with_template`): an acknowledgement or a
+	 * canned answer. The vacation reply's safety rules apply (never to machines,
+	 * lists, system senders, Bcc copies or a bulk sender's bounce address), and
+	 * only to an authenticated sender, only for a new conversation, not for mail
+	 * filed as spam or binned, not for muted threads, group copies or rule
+	 * copies (every member would answer), and once per sender per rule per day.
+	 */
+	const ruleReply = ruleOutcome?.reply;
+	if (
+		ruleReply &&
+		!threadMuted &&
+		!inKnownThread &&
+		trust.authenticated &&
+		input.via !== "group" &&
+		input.via !== "copy" &&
+		targetFolder !== Folders.SPAM &&
+		targetFolder !== Folders.TRASH
+	) {
+		// Only the safety rules: the vacation reply's own settings (dates,
+		// audience, message) belong to the vacation reply, not to this rule.
+		const gate = decideAutoReply({
+			settings: { enabled: true, message: "template" },
+			mailboxId,
+			sender: senderAddress,
+			headerKeys: (parsedEmail.headers ?? []).map((h) => h.key ?? ""),
+			header: (key) => (parsedEmail.headers ?? []).find((h) => (h.key ?? "").toLowerCase() === key)?.value ?? undefined,
+			localMailboxes,
+			envelopeSender: event.from ?? null,
+			recipients: [...allRecipients, ...ccRecipients],
+			ownAddresses: [mailboxId, route.deliveredTo],
+		});
+		if (!gate.target) {
+			console.log(`Rule ${ruleReply.ruleId} for ${mailboxId}: no template reply: ${gate.skip}`);
+		} else {
+			const target = gate.target;
+			ctx.waitUntil(
+				sendRuleTemplateReply(env, {
+					mailboxId,
+					fromName: mailboxSettings.fromName || null,
+					ruleId: ruleReply.ruleId,
+					template: ruleReply.template,
+					target,
+					senderName: parsedEmail.from?.name || null,
+					inboundSubject: parsedEmail.subject || "",
+					inboundMessageId,
+					claim: (ruleId, recipient) =>
+						(stub as unknown as { claimRuleReply(r: string, t: string): Promise<boolean> }).claimRuleReply(ruleId, recipient),
+					release: (ruleId, recipient) =>
+						(stub as unknown as { releaseRuleReply(r: string, t: string): Promise<void> }).releaseRuleReply(ruleId, recipient),
+				}).catch((e) =>
+					console.error(`Rule ${ruleReply.ruleId} template reply to ${target} failed for ${mailboxId}:`, (e as Error).message),
 				),
 			);
 		}
@@ -5309,6 +5908,9 @@ app.get("/api/v1/analytics", async (c) => {
 // unaffected.
 // Outbound webhooks. Authorization lives in ./lib/webhooks.ts.
 app.route("/api/v1/webhooks", webhooks);
+// Installable integrations (adapters) and their connections. Same authority
+// as webhooks; see ./routes/connections.ts.
+app.route("/api/v1", connectionRoutes);
 // Agent inboxes and the realtime event stream. See ./routes/agent-inboxes.ts, ./routes/events.ts.
 app.route("/api/v1/agent-inboxes", agentInboxRoutes);
 app.route("/api/v1/events", eventsRoutes);
