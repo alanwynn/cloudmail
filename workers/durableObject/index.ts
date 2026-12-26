@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Cloudflare, Inc. Licensed under the Apache License 2.0 (LICENSES/Apache-2.0.txt).
 // This file has been modified. This file as a whole is licensed under the Fair Core License (LICENSE).
 
+import { messageDeepLink } from "../../shared/push-policy";
 import { APP_VERSION } from "../../shared/app-version";
 import { DurableObject } from "cloudflare:workers";
 import { drizzle } from "drizzle-orm/durable-sqlite";
@@ -20,6 +21,7 @@ import { searchCountSql, searchListSql } from "./search";
 import type { Env } from "../types";
 import { applyMigrations, dropAllTables, mailboxMigrations } from "./migrations";
 import { attachmentKey, rawMessageKey } from "../lib/attachments";
+import { mayHaveBeenSent } from "../lib/provider-send";
 import { isBlockedAttachment } from "../../shared/attachment-types";
 import {
 	beginIdempotent,
@@ -32,6 +34,7 @@ import {
 	type IdempotencyReleaseInput,
 } from "../lib/idempotency-store";
 import * as features from "./features";
+import { alarmRunCompleted, armAlarm, checkAlarmAtStart, keepAlarm } from "./alarm";
 import * as summaries from "./summaries";
 import * as semantic from "./semantic";
 import { semanticIndex } from "../lib/semantic";
@@ -57,6 +60,18 @@ import * as references from "./references";
 import * as folders from "./folders";
 import * as rateLimit from "./rate-limit";
 import * as rules from "./rules";
+import * as forwardAddresses from "./forward-addresses";
+import * as automationJobs from "./automation-jobs";
+import * as rulesPreview from "./rules-preview";
+import { forwardInboundMessage } from "../lib/forwarding";
+import { FORWARDED_HEADER } from "../../shared/forwarding";
+import { isEventTrigger, type Rule } from "../../shared/rules";
+import type { NotifyEvent, TicketEvent } from "../../shared/adapters";
+import { ticketEventFromRow } from "../lib/ticket-event";
+import { INBOUND_EVENT_ID_RE } from "../../shared/webhooks";
+import * as ruleEvents from "./rule-events";
+import PostalMime from "postal-mime";
+import { deploymentOrigin } from "../lib/deployment-origin";
 import * as transfer from "./transfer";
 import * as threading from "./threading";
 import * as derived from "./derived";
@@ -75,17 +90,31 @@ import {
 	OUTBOX_GRACE_MS,
 	OUTBOX_LOCKED_RECHECK_MS,
 	OUTBOX_RETRY_KEY,
+	CURSOR_KEY as WEBHOOK_CURSOR_KEY,
 	STREAM_CURSOR_KEY,
 	clearOutbox,
 	expireOutbox,
 	flushLedgerToWebhooks,
+	emailSummaryFor,
 	flushOutbox,
 	outboxNextAt,
 	outboxRetryDelayMs,
 	outboxSize,
+	raiseLedgerCursorFloor,
 	validInboundContext,
 	writeOutboxRow,
 } from "./webhook-events";
+import {
+	GATE_SINCE_GRACE_MS,
+	GATE_STALE_MS,
+	gateSupersedes,
+	hooksWantInbound,
+	hooksWantLedger,
+	parseGate,
+	streamOn,
+	wantsInbound,
+	type AutomationGate,
+} from "../../shared/automation-gate";
 import { backgroundLocked } from "../lib/licence";
 import { eventsStub } from "../lib/events";
 import * as approvals from "./approvals";
@@ -94,7 +123,7 @@ import { notifyApproval, notifyFollowups, notifyNewMail } from "../lib/push";
 import { emailApprovalNotice } from "../lib/approval-notice";
 import type { ApprovalStatus } from "../../shared/agent-send-policy";
 import { webhookStub } from "../lib/webhooks";
-import { WEBHOOK_EVENT_TYPES, type WebhookEventType } from "../../shared/webhooks";
+import { WEBHOOK_EVENT_TYPES, buildWebhookPayload, replyEventId, type WebhookEventType } from "../../shared/webhooks";
 import {
 	ALLOWED_SORT_COLUMNS,
 	type ListFilterOptions,
@@ -216,6 +245,8 @@ interface EmailData {
 	 * Absent for everything that was not sent by this app.
 	 */
 	delivery_status?: "queued" | "sent" | null;
+	/** Stored before it is sent: its conversation's reminder waits for {@link MailboxDO.messageSent}. */
+	not_sent_yet?: boolean;
 	priority?: "high" | "low" | null;
 	/** Heuristic spam score at delivery; null when the message was never scored. */
 	spam_score?: number | null;
@@ -237,10 +268,49 @@ interface AttachmentData {
 	disposition?: string | null;
 }
 
+/** Storage key for the automation gate this mailbox last received. */
+const AUTOMATION_GATE_KEY = "automation:gate";
 /** Storage flag: a retention purge has more batches to run from the alarm. */
 const RETENTION_PENDING_KEY = "retention_pending";
 /** Gap between continuation batches, so a big purge never monopolises the object. */
 const RETENTION_CONTINUE_MS = 5_000;
+
+/**
+ * The rule outcome the inbound handler passes to `createEmail`, validated: it
+ * crosses an RPC boundary, so its shape is checked rather than trusted.
+ */
+function parseRuleWork(raw: unknown): {
+	jobs: { kind: "forward" | "notify" | "ticket"; target: string; ruleId: string | null; scope?: string }[];
+	runs: { ruleId: string; actions: string[] }[];
+} | null {
+	if (!raw || typeof raw !== "object") return null;
+	const r = raw as { jobs?: unknown; runs?: unknown };
+	const jobs = (Array.isArray(r.jobs) ? r.jobs : [])
+		.filter(
+			(j): j is { kind: "forward" | "notify" | "ticket"; target: string; ruleId?: unknown; deliveredTo?: unknown; receivedId?: unknown } =>
+				!!j &&
+				typeof j === "object" &&
+				["forward", "notify", "ticket"].includes(String((j as { kind?: unknown }).kind)) &&
+				typeof (j as { target?: unknown }).target === "string",
+		)
+		.slice(0, 5)
+		.map((j) => {
+			// A ticket job keeps the address that routed the message here (see automationJobs.ticketJobScope).
+			const deliveredTo = typeof j.deliveredTo === "string" ? j.deliveredTo.trim().toLowerCase() : "";
+			const receivedId = typeof j.receivedId === "string" && INBOUND_EVENT_ID_RE.test(j.receivedId) ? j.receivedId : null;
+			const scope =
+				j.kind === "ticket" && /^[^\s@:]+@[^\s@:]+$/.test(deliveredTo) && deliveredTo.length <= 320
+					? automationJobs.ticketJobScope(deliveredTo, receivedId)
+					: undefined;
+			return { kind: j.kind, target: j.target.trim().toLowerCase().slice(0, 254), ruleId: typeof j.ruleId === "string" ? j.ruleId : null, ...(scope ? { scope } : {}) };
+		});
+	const runs = (Array.isArray(r.runs) ? r.runs : [])
+		.filter((x): x is { ruleId: string; actions?: unknown } => !!x && typeof x === "object" && typeof (x as { ruleId?: unknown }).ruleId === "string")
+		.slice(0, 100)
+		.map((x) => ({ ruleId: x.ruleId, actions: Array.isArray(x.actions) ? x.actions.map(String).slice(0, 20) : [] }));
+	if (jobs.length === 0 && runs.length === 0) return null;
+	return { jobs, runs };
+}
 
 export class MailboxDO extends DurableObject<Env> {
 	declare __DURABLE_OBJECT_BRAND: never;
@@ -250,7 +320,30 @@ export class MailboxDO extends DurableObject<Env> {
 		super(state, env);
 		this.db = drizzle(this.ctx.storage, { schema });
 		applyMigrations(this.ctx.storage.sql, mailboxMigrations, this.ctx.storage);
+		this.#healAlarmAtStart();
 	}
+
+	/**
+	 * A recorded alarm that is long overdue may never run, and a mailbox with
+	 * work waiting and no alarm will not start by itself; until something new
+	 * is scheduled nothing would put either right. Checked once per start, off
+	 * the request path; it must never stop the mailbox from opening.
+	 * See ./alarm.ts.
+	 */
+	#healAlarmAtStart(): void {
+		try {
+			this.ctx.waitUntil(
+				checkAlarmAtStart(this.ctx, () => features.nextDeadline(this.ctx)).catch((e) =>
+					console.error("start: alarm check failed:", (e as Error).message),
+				),
+			);
+		} catch (e) {
+			console.error("start: alarm check failed:", (e as Error).message);
+		}
+	}
+
+	/** Set while {@link purge} runs; the alarm does nothing then. */
+	#purging = false;
 
 	/** Opening this object already ran pending migrations. Verify their receipts without reading mail. */
 	async verifiedSchemaVersion(): Promise<string | null> {
@@ -347,6 +440,62 @@ export class MailboxDO extends DurableObject<Env> {
 	/** Inbound messages whose events the next flush sends without waiting out the grace period. */
 	private outboxForced = new Set<string>();
 
+	// ── Automation gate ────────────────────────────────────────────
+	//
+	// Whether anything listens to this mailbox's events (a webhook endpoint,
+	// the realtime stream): see ../../shared/automation-gate.ts. Pushed by the
+	// webhook object. Unknown (null) means "behave as before the gate existed":
+	// send everything, and ask for the gate in the background.
+
+	/** undefined: not read from storage yet; null: no gate received. */
+	#gateState: { gate: AutomationGate; checkedAt: number } | null | undefined = undefined;
+	#gatePulledAt = 0;
+
+	async #automationGate(): Promise<AutomationGate | null> {
+		if (this.#gateState === undefined) {
+			const raw = await this.ctx.storage.get<{ gate?: unknown; checkedAt?: unknown }>(AUTOMATION_GATE_KEY);
+			if (this.#gateState === undefined) {
+				const gate = parseGate(raw?.gate);
+				const checkedAt = typeof raw?.checkedAt === "number" ? raw.checkedAt : 0;
+				this.#gateState = gate ? { gate, checkedAt } : null;
+			}
+		}
+		return this.#gateState?.gate ?? null;
+	}
+
+	/** Ask the webhook object for the gate when there is none, or it is a day old. At most once a minute. */
+	#maybePullGate(now: number): void {
+		const state = this.#gateState;
+		if (state && now - state.checkedAt < GATE_STALE_MS) return;
+		if (now - this.#gatePulledAt < 60_000) return;
+		const stub = webhookStub(this.env);
+		if (!stub) return;
+		this.#gatePulledAt = now;
+		this.ctx.waitUntil(
+			stub
+				.getGate()
+				.then((gate) => this.applyAutomationGate(gate))
+				.catch((e) => console.error("automation gate: pull failed:", (e as Error).message)),
+		);
+	}
+
+	/**
+	 * Take a gate from the webhook object. A gate that lets something through
+	 * also releases the events that waited while it was shut.
+	 */
+	async applyAutomationGate(raw: unknown): Promise<{ applied: boolean; epoch: number | null }> {
+		const next = parseGate(raw);
+		if (!next) return { applied: false, epoch: null };
+		const current = await this.#automationGate();
+		if (!gateSupersedes(current, next)) return { applied: false, epoch: current?.epoch ?? null };
+		const state = { gate: next, checkedAt: Date.now() };
+		this.#gateState = state;
+		await this.ctx.storage.put(AUTOMATION_GATE_KEY, state);
+		const now = Date.now();
+		if (wantsInbound(next, now) || hooksWantLedger(next)) this.queueWebhookFlush();
+		return { applied: true, epoch: next.epoch };
+	}
+
 	/** This mailbox's address, from `ctx.id.name` where the runtime provides it. */
 	private mailboxAddress(): string | null {
 		const name = (this.ctx.id as { name?: string }).name;
@@ -369,6 +518,8 @@ export class MailboxDO extends DurableObject<Env> {
 	 * inbound messages whose events go now, without the grace period.
 	 */
 	private queueWebhookFlush(emailIds: string[] = []): void {
+		// Rules on events about sent mail read the same ledger, from their own cursor.
+		this.#queueEventRules();
 		const stub = webhookStub(this.env);
 		// The realtime stream (EventsDO) is fed from the same ledger, from its own
 		// cursor, with every event type: subscribers filter, not this object.
@@ -390,20 +541,40 @@ export class MailboxDO extends DurableObject<Env> {
 					this.webhookFlushAgain = false;
 					const forced = [...this.outboxForced];
 					this.outboxForced.clear();
-					if (!(await this.#flushInboundOutbox(stub, stream, forced))) failed = true;
-					if (stub) {
-						await flushLedgerToWebhooks(this.ctx, this.mailboxAddress(), stub, (address) =>
-							this.wantedWebhookTypes(address),
-						).catch((e) => {
-							failed = true;
-							console.error("webhook flush failed:", (e as Error).message);
-						});
+					// Only the consumers the gate lets through are called. A shut gate
+					// costs no request: inbound rows wait (for a late push, or expire
+					// after three days) and the ledger cursors stay where they are.
+					const gate = await this.#automationGate();
+					const now = Date.now();
+					this.#maybePullGate(now);
+					const hooksIn = stub && (!gate || hooksWantInbound(gate)) ? stub : null;
+					const hooksLedger = stub && (!gate || hooksWantLedger(gate)) ? stub : null;
+					const streamIn = stream && (!gate || streamOn(gate, now)) ? stream : null;
+					if (hooksIn || streamIn) {
+						const notBefore = gate && gate.inboundSince > 0 ? gate.inboundSince - GATE_SINCE_GRACE_MS : 0;
+						const streamNotBefore = gate && gate.streamSince > 0 ? gate.streamSince - GATE_SINCE_GRACE_MS : 0;
+						if (!(await this.#flushInboundOutbox(hooksIn, streamIn, forced, notBefore, streamNotBefore))) failed = true;
 					}
-					if (stream) {
+					if (hooksLedger) {
+						await raiseLedgerCursorFloor(this.ctx, WEBHOOK_CURSOR_KEY, gate ? gate.webhookLedgerSince - GATE_SINCE_GRACE_MS : 0)
+							.then(() =>
+								flushLedgerToWebhooks(this.ctx, this.mailboxAddress(), hooksLedger, (address) =>
+									this.wantedWebhookTypes(address),
+								),
+							)
+							.catch((e) => {
+								failed = true;
+								console.error("webhook flush failed:", (e as Error).message);
+							});
+					}
+					if (streamIn) {
+						await raiseLedgerCursorFloor(this.ctx, STREAM_CURSOR_KEY, gate ? gate.streamSince - GATE_SINCE_GRACE_MS : 0).catch(
+							(e) => console.error("event stream cursor floor failed:", (e as Error).message),
+						);
 						await flushLedgerToWebhooks(
 							this.ctx,
 							this.mailboxAddress(),
-							{ wantedTypes: async () => [...WEBHOOK_EVENT_TYPES], enqueue: async (events) => ({ queued: (await stream.publish(events)).published }) },
+							{ wantedTypes: async () => [...WEBHOOK_EVENT_TYPES], enqueue: async (events) => ({ queued: (await streamIn.publish(events)).published }) },
 							async () => [...WEBHOOK_EVENT_TYPES],
 							STREAM_CURSOR_KEY,
 						).catch((e) => {
@@ -438,6 +609,8 @@ export class MailboxDO extends DurableObject<Env> {
 		stub: ReturnType<typeof webhookStub>,
 		stream: ReturnType<typeof eventsStub>,
 		forced: string[],
+		notBefore = 0,
+		streamNotBefore = 0,
 	): Promise<boolean> {
 		if (outboxSize(this.ctx) === 0) return true;
 		if (await backgroundLocked(this.env)) {
@@ -448,7 +621,7 @@ export class MailboxDO extends DurableObject<Env> {
 			await flushOutbox(
 				this.ctx,
 				{ hooks: stub, stream },
-				{ readyBefore: Date.now() - OUTBOX_GRACE_MS, emailIds: forced },
+				{ readyBefore: Date.now() - OUTBOX_GRACE_MS, emailIds: forced, notBefore, streamNotBefore },
 			);
 		} catch (e) {
 			console.error("message.received hand-off failed:", (e as Error).message);
@@ -2581,6 +2754,30 @@ export class MailboxDO extends DurableObject<Env> {
 	 * attachments; `scheduled_sends` holds only the delivery state. Undo Send is
 	 * this same mechanism with a short delay.
 	 */
+	/**
+	 * When the message `id` was queued to be sent, and for when; null when there
+	 * is no message by this id. One that was stopped (Undo) is still there, in
+	 * Drafts or wherever it was put since (a sent one keeps its entry): a repeat of the request must not send
+	 * it after all. One in Scheduled without its entry was never stopped; nothing
+	 * would send it, so it gets its entry back.
+	 */
+	async queuedSend(id: string): Promise<{ sendAt: string; queuedAt: number; stopped?: boolean } | null> {
+		const row = this.ctx.storage.sql
+			.exec(`SELECT send_at, created_at FROM scheduled_sends WHERE email_id = ?`, id)
+			.toArray()[0] as { send_at: string; created_at: string } | undefined;
+		if (row) return { sendAt: row.send_at, queuedAt: Date.parse(`${row.created_at.replace(" ", "T")}Z`) };
+		const email = this.ctx.storage.sql.exec(`SELECT folder_id, date FROM emails WHERE id = ?`, id).toArray()[0] as { folder_id: string; date: string | null } | undefined;
+		if (!email) return null;
+		const at = Date.parse(email.date ?? "") || 0;
+		if (email.folder_id === Folders.SCHEDULED) {
+			const sendAt = new Date(at || Date.now()).toISOString();
+			features.recordScheduledSend(this.ctx, id, sendAt, { trackingBaseUrl: null, mailboxId: this.mailboxAddress(), track: null });
+			await features.scheduleNextAlarm(this.ctx);
+			return { sendAt, queuedAt: Date.now() };
+		}
+		return { sendAt: "", queuedAt: at, stopped: true };
+	}
+
 	async createScheduledEmail(
 		email: EmailData,
 		attachments: AttachmentData[],
@@ -2593,11 +2790,17 @@ export class MailboxDO extends DurableObject<Env> {
 		tracking?: { trackingBaseUrl?: string | null; mailboxId?: string | null; track?: boolean | null },
 	) {
 		await this.createEmail(Folders.SCHEDULED, { ...email, read: true }, attachments);
-		features.recordScheduledSend(this.ctx, email.id, sendAtIso, {
-			trackingBaseUrl: tracking?.trackingBaseUrl ?? null,
-			mailboxId: tracking?.mailboxId ?? this.mailboxAddress(),
-			track: tracking?.track ?? null,
-		});
+		try {
+			features.recordScheduledSend(this.ctx, email.id, sendAtIso, {
+				trackingBaseUrl: tracking?.trackingBaseUrl ?? null,
+				mailboxId: tracking?.mailboxId ?? this.mailboxAddress(),
+				track: tracking?.track ?? null,
+			});
+		} catch (e) {
+			// Nothing would send it. The caller hears that it was not queued.
+			trash.deleteOrTrash(this.ctx, [email.id], { permanent: true });
+			throw e;
+		}
 		await features.scheduleNextAlarm(this.ctx);
 		return { email_id: email.id, send_at: sendAtIso, status: "pending" };
 	}
@@ -2627,6 +2830,34 @@ export class MailboxDO extends DurableObject<Env> {
 			// drain it even when nothing else is pending.
 			await features.scheduleNextAlarm(this.ctx).catch(() => {});
 		}
+	}
+
+	/** A person asks for an unconfirmed message to be sent once more. See features.sendUnconfirmedAgain. */
+	async sendUnconfirmedAgain(emailId: string, expectAttempts?: number) {
+		try {
+			return await features.sendUnconfirmedAgain(this.ctx, this.env, emailId, {
+				checkRateLimit: () => this.checkSendRateLimit(),
+				expectAttempts,
+			});
+		} finally {
+			this.queueWebhookFlush();
+			await features.scheduleNextAlarm(this.ctx).catch(() => {});
+		}
+	}
+
+	/** A person says an unconfirmed message did arrive. See features.markUnconfirmedSent. */
+	async markUnconfirmedSent(emailId: string, expectAttempts?: number) {
+		return features.markUnconfirmedSent(this.ctx, emailId, expectAttempts);
+	}
+
+	/** Sends given up on in the last week that nobody has dealt with: what the app's notice lists. */
+	async listFailedSends() {
+		return features.listFailedSends(this.ctx);
+	}
+
+	/** Sends with no clear answer and no verdict since: what the app's notice lists. */
+	async listUnconfirmedSends() {
+		return features.listUnconfirmedSends(this.ctx);
 	}
 
 	/** A feedback-loop complaint about a message this mailbox sent. See features.recordComplaint. */
@@ -2676,6 +2907,23 @@ export class MailboxDO extends DurableObject<Env> {
 	}
 
 	/**
+	 * A person's sequence ended with a step whose outcome is not known. Kept by
+	 * itself, for good: the delivery history is thinned out after a while, and a
+	 * stopped sequence must not go on because of that.
+	 */
+	async stopSequence(enrollmentId: string) {
+		await this.ctx.storage.put(`sequence-stopped:${enrollmentId}`, Date.now());
+	}
+
+	/**
+	 * Asked before each step, so that a sequence stays stopped also when the write
+	 * in its own data failed. "It was sent" and later reports don't change it.
+	 */
+	async isSequenceStopped(enrollmentId: string): Promise<boolean> {
+		return (await this.ctx.storage.get(`sequence-stopped:${enrollmentId}`)) !== undefined;
+	}
+
+	/**
 	 * Record what actually happened when a message was handed to the provider.
 	 *
 	 * The send routes answer `202 {"status":"sent"}` and write the Sent copy
@@ -2695,6 +2943,14 @@ export class MailboxDO extends DurableObject<Env> {
 		const result = features.recordDelivery(this.ctx, emailId, outcome);
 		this.queueWebhookFlush();
 		return result;
+	}
+
+	/** A message stored with `not_sent_yet` went out, or may have: the reminder of its conversation starts over from it. */
+	async messageSent(id: string) {
+		const row = this.ctx.storage.sql.exec(`SELECT thread_id FROM emails WHERE id = ?`, id).toArray()[0] as { thread_id: string | null } | undefined;
+		if (row && followups.onEmailStored(this.ctx, { id, folder_id: Folders.SENT, thread_id: row.thread_id }) === "reset") {
+			await features.scheduleNextAlarm(this.ctx);
+		}
 	}
 
 	/**
@@ -2935,6 +3191,10 @@ export class MailboxDO extends DurableObject<Env> {
 			version: version ?? 0,
 			inboxUnread: counts.n,
 			inboxUnreadHighPriority: counts.high,
+			// Sends with no clear answer that a person has not dealt with yet; the
+			// app shows a notice while this is above zero. One indexed count.
+			sendsUnconfirmed: features.countUnconfirmedSends(this.ctx),
+			sendsFailed: features.countFailedSends(this.ctx),
 		};
 	}
 
@@ -2950,11 +3210,16 @@ export class MailboxDO extends DurableObject<Env> {
 	}
 
 	async createRule(input: rules.RuleInput) {
-		return rules.createRule(this.ctx, input);
+		const created = rules.createRule(this.ctx, input);
+		// An event rule starts from the ledger as it is now: the next event counts.
+		await ruleEvents.startCursorIfNeeded(this.ctx);
+		return created;
 	}
 
 	async updateRule(id: string, patch: Partial<rules.RuleInput>) {
-		return rules.updateRule(this.ctx, id, patch);
+		const updated = rules.updateRule(this.ctx, id, patch);
+		await ruleEvents.startCursorIfNeeded(this.ctx);
+		return updated;
 	}
 
 	async deleteRule(id: string) {
@@ -2963,6 +3228,368 @@ export class MailboxDO extends DurableObject<Env> {
 
 	async reorderRules(ids: string[]) {
 		return rules.reorderRules(this.ctx, ids);
+	}
+
+	/** Run a rule, saved or not, over the newest stored messages. Changes nothing. */
+	async previewRule(rule: Rule, limit?: number) {
+		return rulesPreview.previewRule(this.ctx, rule, this.mailboxAddress(), limit);
+	}
+
+	/** Why a saved rule does or does not match one stored message. Null when either is missing. */
+	async testRule(ruleId: string, emailId: string) {
+		const rule = rules.getRule(this.ctx, ruleId);
+		if (!rule) return null;
+		const result = rulesPreview.testRule(this.ctx, rule, emailId, this.mailboxAddress());
+		return result ? { rule_id: rule.id, email_id: emailId, ...result } : null;
+	}
+
+	async listRuleRuns(ruleId: string, limit?: number) {
+		return rules.getRule(this.ctx, ruleId) ? rules.listRuleRuns(this.ctx, ruleId, limit) : null;
+	}
+
+	/** Whether a message about to be stored replies to mail this mailbox sent, from its own threading headers. */
+	#repliesToSent(email: { in_reply_to?: string | null; email_references?: string | null }): boolean {
+		const candidates: string[] = [];
+		if (email.in_reply_to) candidates.push(email.in_reply_to);
+		if (email.email_references) {
+			try {
+				const parsed = JSON.parse(email.email_references);
+				if (Array.isArray(parsed)) candidates.push(...parsed.map(String));
+			} catch {
+				// An older row keeps the header as written: whitespace-separated ids.
+				candidates.push(...email.email_references.split(/\s+/).filter(Boolean));
+			}
+		}
+		return candidates.length > 0 && rulesPreview.isReplyToSent(this.ctx, candidates);
+	}
+
+	/** Whether a message with these ancestor Message-IDs replies to mail this mailbox sent. */
+	async isReplyToSent(candidates: string[]): Promise<boolean> {
+		if (!Array.isArray(candidates)) return false;
+		return rulesPreview.isReplyToSent(this.ctx, candidates.filter((c) => typeof c === "string"));
+	}
+
+	// ── Forward addresses (./forward-addresses.ts) ──────────────────
+
+	async listForwardAddresses() {
+		return forwardAddresses.listForwardAddresses(this.ctx);
+	}
+
+	async isForwardVerified(address: string) {
+		return forwardAddresses.isForwardVerified(this.ctx, address);
+	}
+
+	/** Throws ForwardAddressError (`code`: invalid_address, too_many). */
+	async requestForwardAddress(address: string, requestedBy: string | null) {
+		return forwardAddresses.requestForwardAddress(this.ctx, address, requestedBy, Date.now());
+	}
+
+	async forwardAddressForToken(token: string) {
+		return forwardAddresses.forwardAddressForToken(this.ctx, token, Date.now());
+	}
+
+	async confirmForwardAddress(token: string) {
+		return forwardAddresses.confirmForwardAddress(this.ctx, token, Date.now());
+	}
+
+	async removeForwardAddress(address: string) {
+		return forwardAddresses.removeForwardAddress(this.ctx, address);
+	}
+
+	/**
+	 * The forward in mailbox settings, checked: keeps an address that was set
+	 * before addresses were confirmed (once), then says whether it is
+	 * confirmed. `grandfathered` names the kept forward when the caller should
+	 * send the one-time notice now: only while it is the active forward
+	 * (`active`, default `address`). The caller reports the outcome with
+	 * settleGrandfatherNotice.
+	 */
+	async checkSettingsForward(address: string | null, active?: string | null): Promise<{ verified: boolean; grandfathered: string | null }> {
+		const now = Date.now();
+		await forwardAddresses.grandfatherForward(this.ctx, address, now);
+		const verified = address ? forwardAddresses.isForwardVerified(this.ctx, address) : false;
+		// Named whether it was kept just now or by 1.27.0 (which told nobody).
+		// A failed notice claim must not stop a confirmed forward.
+		let grandfathered: string | null = null;
+		try {
+			grandfathered = await forwardAddresses.claimGrandfatherNotice(this.ctx, active === undefined ? address : active, now);
+		} catch (e) {
+			console.error("forward notice claim failed:", (e as Error).message);
+		}
+		return { verified, grandfathered };
+	}
+
+	/** Whether anyone received the kept-forward notice claimed by checkSettingsForward. */
+	async settleGrandfatherNotice(delivered: boolean): Promise<void> {
+		await forwardAddresses.settleGrandfatherNotice(this.ctx, delivered);
+	}
+
+	// ── Rule jobs (./automation-jobs.ts) ────────────────────────────
+
+	#jobsRunning: Promise<void> | null = null;
+	#jobsAgain = false;
+	#eventRulesRunning: Promise<void> | null = null;
+	#eventRulesAgain = false;
+
+	/**
+	 * Run rules on sent, bounced and opened (./rule-events.ts) in the background
+	 * after the ledger changed. Reads nothing when the mailbox has no such rule.
+	 * Never throws.
+	 */
+	#queueEventRules(): void {
+		if (this.#eventRulesRunning) {
+			this.#eventRulesAgain = true;
+			return;
+		}
+		const run = async () => {
+			try {
+				do {
+					this.#eventRulesAgain = false;
+					const written = await ruleEvents.runLedgerRules(this.ctx, this.mailboxAddress());
+					if (written > 0) this.queueAutomationJobs();
+				} while (this.#eventRulesAgain);
+			} catch (e) {
+				console.error("event rules failed:", (e as Error).message);
+			} finally {
+				this.#eventRulesRunning = null;
+			}
+		};
+		this.#eventRulesRunning = run();
+		this.ctx.waitUntil(this.#eventRulesRunning);
+	}
+
+	/**
+	 * `followup.due` to webhook endpoints that want it and to the live stream,
+	 * once, when reminders fire. Best effort: a failed hand-off is logged, not
+	 * retried (the reminder itself is already back in the inbox).
+	 */
+	async #publishFollowupsDue(fired: readonly followups.FiredFollowup[]): Promise<void> {
+		const mailbox = this.mailboxAddress();
+		if (!mailbox || fired.length === 0) return;
+		const stub = webhookStub(this.env);
+		const stream = eventsStub(this.env);
+		const gate = await this.#automationGate();
+		const now = Date.now();
+		const hooks = stub && (!gate || gate.webhookTypes.includes("followup.due")) ? stub : null;
+		const live = stream && (!gate || streamOn(gate, now)) ? stream : null;
+		if (!hooks && !live) return;
+		const events: { eventId: string; type: WebhookEventType; mailbox: string; payload: string; now: number }[] = [];
+		for (const reminder of fired) {
+			const summary = emailSummaryFor(this.ctx, reminder.emailId);
+			if (!summary) continue;
+			// Stable per firing (the reminder's due time), so a retried alarm does not
+			// send it twice and a reminder set again sends again.
+			const eventId = `evt_followup_${reminder.emailId}_${reminder.dueAt.replace(/\D/g, "")}`;
+			const payload = buildWebhookPayload({
+				id: eventId,
+				type: "followup.due",
+				createdAt: new Date(now).toISOString(),
+				mailbox,
+				data: summary,
+				detail: { recipient: reminder.recipient },
+			});
+			events.push({ eventId, type: "followup.due", mailbox, payload: JSON.stringify(payload), now });
+		}
+		if (events.length === 0) return;
+		// Each consumer on its own: one failing must not cost the other its event.
+		await Promise.all([
+			(async () => {
+				if (hooks && (await this.wantedWebhookTypes(mailbox)).includes("followup.due")) await hooks.enqueue(events);
+			})().catch((e) => console.error("followup.due to webhooks failed:", (e as Error).message)),
+			live ? live.publish(events).catch((e) => console.error("followup.due to the stream failed:", (e as Error).message)) : null,
+		]);
+	}
+
+	/** Run due rule jobs in the background; arms the alarm for the rest. Never throws. */
+	queueAutomationJobs(): void {
+		if (this.#jobsRunning) {
+			this.#jobsAgain = true;
+			return;
+		}
+		const run = async () => {
+			try {
+				do {
+					this.#jobsAgain = false;
+					await this.#runDueJobs();
+				} while (this.#jobsAgain);
+			} catch (e) {
+				console.error("rule jobs failed:", (e as Error).message);
+			} finally {
+				this.#jobsRunning = null;
+			}
+		};
+		this.#jobsRunning = run();
+		this.ctx.waitUntil(this.#jobsRunning);
+	}
+
+	async #runDueJobs(): Promise<void> {
+		const now = Date.now();
+		automationJobs.pruneJobs(this.ctx, now);
+		if (await backgroundLocked(this.env)) {
+			// Waits with the message, as the webhook outbox does.
+			if (automationJobs.nextJobAt(this.ctx) !== null) await summaries.armAlarmAt(this.ctx, now + OUTBOX_LOCKED_RECHECK_MS);
+			return;
+		}
+		const due = automationJobs.claimDueJobs(this.ctx, now);
+		for (const job of due) {
+			let result: { outcome: "done" | "skipped" | "retry" | "failed"; error?: string | null };
+			try {
+				result =
+					job.kind === "notify" ? await this.#runNotifyJob(job) : job.kind === "ticket" ? await this.#runTicketJob(job) : await this.#runForwardJob(job);
+			} catch (e) {
+				// A forward that may have gone out is not sent a second time.
+				result = { outcome: mayHaveBeenSent(e) ? "failed" : "retry", error: (e as Error).message };
+			}
+			const status = automationJobs.finishJob(this.ctx, job, result, Date.now());
+			if (status !== "done") console.log(`rule job ${job.id}: ${status}${result.error ? ` (${result.error})` : ""}`);
+		}
+		const next = automationJobs.nextJobAt(this.ctx);
+		if (next !== null) await summaries.armAlarmAt(this.ctx, Math.max(next, Date.now() + 1000));
+	}
+
+	/**
+	 * Hand a notification to the connection's own object (ConnectorDO), which
+	 * sends it with its own retries. Keyed by the message's Message-ID, so
+	 * group copies and repeated hand-offs notify once.
+	 */
+	async #runNotifyJob(job: automationJobs.AutomationJob): Promise<{ outcome: "done" | "skipped" | "retry" | "failed"; error?: string | null }> {
+		const mailbox = this.mailboxAddress();
+		const ns = (this.env as unknown as { CONNECTORS?: DurableObjectNamespace }).CONNECTORS;
+		if (!mailbox || !ns) return { outcome: "skipped", error: "integrations are not set up on this deployment" };
+		const row = this.ctx.storage.sql
+			.exec(
+				`SELECT id, subject, sender, sender_name, recipient, snippet, date, message_id, folder_id FROM emails WHERE id = ?`,
+				job.emailId,
+			)
+			.toArray()[0] as
+			| {
+					id: string;
+					subject: string | null;
+					sender: string | null;
+					sender_name: string | null;
+					recipient: string | null;
+					snippet: string | null;
+					date: string | null;
+					message_id: string | null;
+					folder_id: string;
+			  }
+			| undefined;
+		if (!row) return { outcome: "skipped", error: "message deleted" };
+		if (row.folder_id === Folders.SPAM || row.folder_id === Folders.TRASH) {
+			return { outcome: "skipped", error: `message is in ${row.folder_id}` };
+		}
+		const rule = job.ruleId ? rules.getRule(this.ctx, job.ruleId) : null;
+		const origin = await deploymentOrigin(this.env).catch(() => null);
+		// An event job (sent, bounced, opened, follow-up due) carries its event in
+		// its id, decided when it was queued: a rule edited since cannot change it.
+		const scoped = ruleEvents.eventFromJobId(job.id);
+		const trigger = scoped?.event;
+		const event: NotifyEvent = {
+			mailbox,
+			emailId: row.id,
+			rule: rule?.name ?? null,
+			subject: row.subject ?? "",
+			from: row.sender ?? "",
+			fromName: row.sender_name,
+			snippet: (row.snippet ?? "").slice(0, 600),
+			receivedAt: row.date ?? new Date().toISOString(),
+			link: origin ? `${origin}${messageDeepLink(mailbox, row.id, row.folder_id)}` : null,
+			...(trigger ? { trigger, to: (scoped?.recipient ?? row.recipient ?? "").slice(0, 300) || null } : {}),
+		};
+		// The connector refuses ids over 300 characters; a long Message-ID is
+		// hashed (not cut: two could share a prefix), so it still notifies once.
+		// Incoming mail dedups by Message-ID (group copies notify once); an event
+		// on sent mail by its job, so "sent" and "bounced" are two notifications.
+		const raw = trigger ? `ev:${job.id}` : `msg:${row.message_id || row.id}`;
+		const key =
+			raw.length <= 200
+				? raw
+				: `msg:sha256:${[...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(raw)))].map((b) => b.toString(16).padStart(2, "0")).join("")}`;
+		await (ns.get(ns.idFromName(job.target)) as unknown as { enqueue(j: { id: string; event: typeof event }[]): Promise<unknown> }).enqueue([{ id: key, event }]);
+		return { outcome: "done" };
+	}
+
+	/**
+	 * Hand a received message to a ticket connection's object (ConnectorDO),
+	 * which opens a ticket for a new conversation or adds a reply to the one
+	 * it already opened, with its own retries. The connection dedups by
+	 * Message-ID (or, without one, by the received event id) per delivered-to
+	 * address, so group copies and repeated hand-offs make one ticket.
+	 */
+	async #runTicketJob(job: automationJobs.AutomationJob): Promise<{ outcome: "done" | "skipped" | "retry" | "failed"; error?: string | null }> {
+		const mailbox = this.mailboxAddress();
+		const ns = (this.env as unknown as { CONNECTORS?: DurableObjectNamespace }).CONNECTORS;
+		if (!mailbox || !ns) return { outcome: "skipped", error: "integrations are not set up on this deployment" };
+		const row = this.ctx.storage.sql
+			.exec(
+				`SELECT id, subject, sender, sender_name, body, date, message_id, in_reply_to, email_references, folder_id FROM emails WHERE id = ?`,
+				job.emailId,
+			)
+			.toArray()[0] as
+			| {
+					id: string;
+					subject: string | null;
+					sender: string | null;
+					sender_name: string | null;
+					body: string | null;
+					date: string | null;
+					message_id: string | null;
+					in_reply_to: string | null;
+					email_references: string | null;
+					folder_id: string;
+			  }
+			| undefined;
+		if (!row) return { outcome: "skipped", error: "message deleted" };
+		if (row.folder_id === Folders.SPAM || row.folder_id === Folders.TRASH) {
+			return { outcome: "skipped", error: `message is in ${row.folder_id}` };
+		}
+		const rule = job.ruleId ? rules.getRule(this.ctx, job.ruleId) : null;
+		const origin = await deploymentOrigin(this.env).catch(() => null);
+		const source = automationJobs.ticketJobSource(job.id, job.target);
+		const event = ticketEventFromRow(row, {
+			mailbox,
+			deliveredTo: source.deliveredTo ?? mailbox,
+			receivedId: source.receivedId,
+			rule: rule?.name ?? null,
+			link: origin ? `${origin}${messageDeepLink(mailbox, row.id, row.folder_id)}` : null,
+		});
+		await (ns.get(ns.idFromName(job.target)) as unknown as { enqueueTicket(events: TicketEvent[]): Promise<unknown> }).enqueueTicket([event]);
+		return { outcome: "done" };
+	}
+
+	/** One forward a rule decided on. Checked again here: the address may have been removed since. */
+	async #runForwardJob(job: automationJobs.AutomationJob): Promise<{ outcome: "done" | "skipped" | "retry" | "failed"; error?: string | null }> {
+		const mailbox = this.mailboxAddress();
+		if (!mailbox) return { outcome: "failed", error: "mailbox address unknown" };
+		if (!forwardAddresses.isForwardVerified(this.ctx, job.target)) {
+			return { outcome: "skipped", error: "forward address not confirmed" };
+		}
+		const row = this.ctx.storage.sql
+			.exec(`SELECT recipient, cc, folder_id FROM emails WHERE id = ?`, job.emailId)
+			.toArray()[0] as { recipient: string | null; cc: string | null; folder_id: string } | undefined;
+		if (!row) return { outcome: "skipped", error: "message deleted" };
+		if (row.folder_id === Folders.SPAM || row.folder_id === Folders.TRASH) {
+			return { outcome: "skipped", error: `message is in ${row.folder_id}` };
+		}
+		const raw = await this.env.BUCKET.get(rawMessageKey(job.emailId));
+		if (!raw) return { outcome: "retry", error: "original message not found" };
+		const parsed = await new PostalMime().parse(await raw.arrayBuffer());
+		if ((parsed.headers ?? []).some((h) => (h.key ?? "").toLowerCase() === FORWARDED_HEADER.toLowerCase())) {
+			return { outcome: "skipped", error: "already forwarded once" };
+		}
+		const settings = await readMailboxSettings(this.env, mailbox);
+		const split = (v: string | null) => (v ?? "").split(",").map((a) => a.trim()).filter(Boolean);
+		await forwardInboundMessage({
+			binding: this.env,
+			env: this.env,
+			mailboxId: mailbox,
+			mailboxName: settings.fromName || null,
+			target: job.target,
+			parsed,
+			to: split(row.recipient),
+			cc: split(row.cc),
+		});
+		return { outcome: "done" };
 	}
 
 	/**
@@ -3095,6 +3722,16 @@ export class MailboxDO extends DurableObject<Env> {
 	 * went out inside the cooldown window. Claim and record are one call so two
 	 * messages arriving together cannot both decide they are first.
 	 */
+	/** One template reply per sender per rule per day; see ./rules.ts. */
+	async claimRuleReply(ruleId: string, recipient: string) {
+		return rules.claimRuleReply(this.ctx, ruleId, recipient);
+	}
+
+	/** Give a claim back when the send was refused outright, so a later message can still get the reply. */
+	async releaseRuleReply(ruleId: string, recipient: string) {
+		rules.releaseRuleReply(this.ctx, ruleId, recipient);
+	}
+
 	async claimAutoReply(recipient: string) {
 		return rules.claimAutoReply(this.ctx, recipient);
 	}
@@ -3165,6 +3802,7 @@ export class MailboxDO extends DurableObject<Env> {
 	 * others, and the alarm is always re-armed for whatever remains outstanding.
 	 */
 	async alarm(): Promise<void> {
+		if (this.#purging) return;
 		try {
 			features.processDueSnoozes(this.ctx);
 			// A snooze that ended put its message back in a folder.
@@ -3228,6 +3866,13 @@ export class MailboxDO extends DurableObject<Env> {
 			const fired = followups.processDueFollowups(this.ctx);
 			if (fired.length > 0) {
 				console.log(`alarm: ${fired.length} follow-up reminder(s) returned to the inbox.`);
+				// Rules on "no reply yet", and the followup.due webhook.
+				try {
+					if (ruleEvents.runFollowupRules(this.ctx, this.mailboxAddress(), fired) > 0) this.queueAutomationJobs();
+				} catch (e) {
+					console.error("alarm: follow-up rules failed:", (e as Error).message);
+				}
+				this.ctx.waitUntil(this.#publishFollowupsDue(fired).catch((e) => console.error("followup.due webhook failed:", (e as Error).message)));
 				this.ctx.waitUntil(this.#requestNudgeDrafts(fired));
 				const mailboxId = this.mailboxAddress();
 				if (mailboxId) this.ctx.waitUntil(notifyFollowups(this.env, mailboxId, fired).then(() => {}, () => {}));
@@ -3351,6 +3996,10 @@ export class MailboxDO extends DurableObject<Env> {
 		this.queueWebhookFlush();
 		if (this.webhookFlushRunning) await this.webhookFlushRunning;
 
+		// Rule forwards that failed or were not reached; same reasoning.
+		this.queueAutomationJobs();
+		if (this.#jobsRunning) await this.#jobsRunning;
+
 		/**
 		 * Mail import: one bounded step (about 20 s or 250 messages), last so
 		 * everything time-sensitive above has already run. The cursor is saved
@@ -3371,6 +4020,8 @@ export class MailboxDO extends DurableObject<Env> {
 		if (moreRetention) await this.#armRetentionContinuation();
 		if (triageMore) await summaries.armAlarmAt(this.ctx, Date.now() + triage.TRIAGE_DELAY_MS);
 		if (pushMore !== null) await summaries.armAlarmAt(this.ctx, pushMore);
+		// The run reached its end: timed work is running again. See ./alarm.ts.
+		await alarmRunCompleted(this.ctx);
 	}
 
 	// ── Retention ──────────────────────────────────────────────────
@@ -3394,9 +4045,7 @@ export class MailboxDO extends DurableObject<Env> {
 	/** Fire the alarm soon to continue a purge; never pushes back an earlier one. */
 	async #armRetentionContinuation(): Promise<void> {
 		await this.ctx.storage.put(RETENTION_PENDING_KEY, true);
-		const when = Date.now() + RETENTION_CONTINUE_MS;
-		const existing = await this.ctx.storage.getAlarm();
-		if (existing === null || when < existing) await this.ctx.storage.setAlarm(when);
+		await armAlarm(this.ctx, Date.now() + RETENTION_CONTINUE_MS);
 	}
 
 	/**
@@ -3812,6 +4461,30 @@ export class MailboxDO extends DurableObject<Env> {
 	 * the state a brand-new mailbox would be in, seeded folders included.
 	 */
 	async purge(): Promise<string[]> {
+		// No new alarm run may start while the mailbox is being emptied: the
+		// steps wait on other services, and an alarm that came due in between
+		// would send or file mail that is about to be deleted. (A run already
+		// in progress when this begins finishes what it had claimed.)
+		this.#purging = true;
+		const giveBack = await keepAlarm(this.ctx);
+		try {
+			return await this.#purge();
+		} catch (e) {
+			// The mailbox still exists. Whatever it had waiting needs its alarm back.
+			await giveBack().catch(() => {});
+			await features.scheduleNextAlarm(this.ctx).catch(() => {});
+			throw e;
+		} finally {
+			this.#purging = false;
+		}
+	}
+
+	async #purge(): Promise<string[]> {
+		try {
+			await this.ctx.storage.deleteAlarm();
+		} catch (e) {
+			console.error("purge: deleteAlarm failed:", (e as Error).message);
+		}
 		// Vectors first: dropping the tables below bypasses the delete trigger
 		// that normally queues them, and afterwards nothing knows their ids.
 		// Covers mailbox delete, agent inbox expiry and account deletion, which
@@ -3885,6 +4558,7 @@ export class MailboxDO extends DurableObject<Env> {
 		email: EmailData,
 		attachments: AttachmentData[],
 		inbound?: unknown,
+		automation?: unknown,
 	) {
 		// Resolve folder name or ID to the actual folder ID.
 		const folderRow = this.db
@@ -3911,6 +4585,14 @@ export class MailboxDO extends DurableObject<Env> {
 		// Nothing to record when neither webhooks nor the event stream is bound.
 		const inboundEvent = parsedInbound && (webhookStub(this.env) || eventsStub(this.env)) ? parsedInbound : null;
 		const storedAt = Date.now();
+		// The event is always recorded with the message, so a gate pushed late
+		// releases it rather than losing it. It is only sent on, now and by the
+		// backstop alarm, when something listens. See ../../shared/automation-gate.ts.
+		const gate = inboundEvent ? await this.#automationGate() : null;
+		const eventPending = !!inboundEvent && (gate === null || wantsInbound(gate, storedAt));
+		// What the inbound handler's rules decided: forwards to run after the
+		// insert, and which rules matched. Only for mail that arrived.
+		const ruleWork = inbound !== undefined && !isSent ? parseRuleWork(automation) : null;
 
 		this.ctx.storage.transactionSync(() => {
 			// Sent emails are always read — the sender obviously knows what they wrote.
@@ -3957,15 +4639,32 @@ export class MailboxDO extends DurableObject<Env> {
 				// This object's own address is authoritative over what the caller said.
 				const mailbox = this.mailboxAddress() ?? inboundEvent.mailbox;
 				writeOutboxRow(this.ctx, email.id, { ...inboundEvent, mailbox }, storedAt);
+				// `message.reply_received` too, when it replies to mail this mailbox
+				// sent. Recorded like the received event whatever the gate says, so
+				// a consumer added later still gets it; only messages with
+				// threading headers pay the one local lookup.
+				if (this.#repliesToSent(email)) {
+					writeOutboxRow(this.ctx, email.id, { ...inboundEvent, mailbox, eventId: replyEventId(inboundEvent.eventId) }, storedAt);
+				}
+				// Nothing listens, so no flush will expire the waiting rows: do it here.
+				if (!eventPending) expireOutbox(this.ctx, storedAt);
+			}
+
+			if (ruleWork) {
+				automationJobs.writeJobs(this.ctx, email.id, ruleWork.jobs, storedAt);
+				rules.recordRuleRuns(this.ctx, ruleWork.runs, { id: email.id, subject: email.subject ?? null, sender: email.sender ?? null }, storedAt);
 			}
 		});
 
+		if (ruleWork && ruleWork.jobs.length > 0) this.queueAutomationJobs();
+
 		// The backstop: forwards the event if the handler never asks for it.
-		if (inboundEvent) await summaries.armAlarmAt(this.ctx, storedAt + OUTBOX_BACKSTOP_MS);
+		if (eventPending) await summaries.armAlarmAt(this.ctx, storedAt + OUTBOX_BACKSTOP_MS);
+		if (inboundEvent) this.#maybePullGate(storedAt);
 
 		// An inbound reply cancels a follow-up reminder in its thread; replying
 		// again yourself restarts it. Never throws. See ./followups.ts.
-		if (followups.onEmailStored(this.ctx, {
+		if (!email.not_sent_yet && followups.onEmailStored(this.ctx, {
 			id: email.id,
 			folder_id: folderId,
 			thread_id: email.thread_id ?? null,
@@ -3984,6 +4683,10 @@ export class MailboxDO extends DurableObject<Env> {
 		}
 		// New mail: wake the mail apps waiting on it (./eas.ts).
 		this.#easSignal();
+		// Whether the inbound handler should ask for the event to be sent now
+		// (`forwardInboundEvent`). False when nothing listens, which spares it
+		// that request.
+		return { eventPending };
 	}
 
 	// ── Semantic search (./semantic.ts) ────────────────────────────

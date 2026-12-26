@@ -2,6 +2,9 @@ package cmd
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -66,6 +69,7 @@ when a default mailbox is configured.`),
 			if listAll || !a.mailboxExplicit {
 				res, err := a.Client.ListAllApprovals(a.Ctx(c), status, a.pageLimit(0))
 				if err == nil {
+					a.absoluteApprovalLinks(res.Approvals)
 					where := fmt.Sprintf("%d mailbox(es)", len(res.MailboxesChecked))
 					if len(res.MailboxesChecked) == 1 {
 						where = res.MailboxesChecked[0]
@@ -95,6 +99,7 @@ when a default mailbox is configured.`),
 			if err != nil {
 				return err
 			}
+			a.absoluteApprovalLinks(items)
 			return a.emit(output.Result{
 				Data:      items,
 				Columns:   approvalColumns(),
@@ -108,12 +113,13 @@ when a default mailbox is configured.`),
 	list.Flags().StringVar(&status, "status", "pending", "which: "+strings.Join(api.ApprovalStatuses, ", "))
 
 	show := &cobra.Command{
-		Use:   "show <approval-id>",
-		Short: "Show one held send in full",
-		Args:  cobra.ExactArgs(1),
+		Use:     "show <approval-id>",
+		Aliases: []string{"get"},
+		Short:   "Show one held send in full",
+		Args:    cobra.ExactArgs(1),
 		Long: strings.TrimSpace(`
 Show one held send: the message exactly as approving sends it, its approval_url
-(the page that opens it directly), its status and, once sent, each message's id
+(the link that opens it in its conversation, to approve, edit or reject), its status and, once sent, each message's id
 and delivery status. Without --mailbox the id is looked up in every mailbox you
 can read.`),
 		RunE: func(c *cobra.Command, args []string) error {
@@ -285,6 +291,65 @@ sent.`),
 	revise.Flags().StringVar(&rmdf, "markdown-file", "", "replace the body with this Markdown file, rendered by the server (- for stdin)")
 	revise.MarkFlagsMutuallyExclusive("body-file", "markdown-file")
 
+	var attOut string
+	attachment := &cobra.Command{
+		Use:   "attachment <approval-id> <message> <attachment>",
+		Short: "Download an attachment of a held message",
+		Long: strings.TrimSpace(`
+Download one attachment of a held message, so you can look at it before
+approving. <message> and <attachment> are positions from 0, in the order
+` + "`approval show`" + ` lists messages and their attachments. Available while the
+send is pending or failed; once it is sent or rejected the stored copy is gone
+(exit 3, not found). Without --output-file the bytes go to stdout.`),
+		Example: exampleBlock(
+			"cloudmail approval attachment <approval-id> 0 0 --output-file ./quote.pdf",
+			"cloudmail approval attachment <approval-id> 0 1 > chart.png",
+		),
+		Args: cobra.ExactArgs(3),
+		RunE: func(c *cobra.Command, args []string) error {
+			mb, err := a.mustMailbox()
+			if err != nil {
+				return err
+			}
+			m, err1 := strconv.Atoi(args[1])
+			n, err2 := strconv.Atoi(args[2])
+			if err1 != nil || err2 != nil || m < 0 || n < 0 {
+				return fail.Usagef("<message> and <attachment> are positions from 0, like 0 or 1")
+			}
+			if attOut == "" {
+				_, _, err := a.Client.DownloadHeldAttachment(a.Ctx(c), mb, args[0], m, n, a.Out.Out())
+				return err
+			}
+			// Written beside the destination and renamed into place, so a failed
+			// download never leaves a truncated file under the name asked for.
+			tmp, err := os.CreateTemp(filepath.Dir(attOut), ".cloudmail-attachment-*")
+			if err != nil {
+				return fail.Errf("cannot write next to %s: %v", attOut, err)
+			}
+			defer os.Remove(tmp.Name())
+			if err := tmp.Chmod(0o600); err != nil {
+				tmp.Close()
+				return fail.Errf("cannot write %s: %v", attOut, err)
+			}
+			size, ctype, err := a.Client.DownloadHeldAttachment(a.Ctx(c), mb, args[0], m, n, tmp)
+			if cerr := tmp.Close(); err == nil && cerr != nil {
+				err = fail.Errf("cannot write %s: %v", attOut, cerr)
+			}
+			if err != nil {
+				return err
+			}
+			if err := os.Rename(tmp.Name(), attOut); err != nil {
+				return fail.Errf("cannot write %s: %v", attOut, err)
+			}
+			return a.emit(output.Result{
+				Data:    map[string]any{"path": attOut, "bytes": size, "content_type": ctype},
+				Summary: fmt.Sprintf("wrote %s to %s", humanBytes(float64(size)), attOut),
+			})
+		},
+	}
+	// No shorthand: -o is the global --output flag.
+	attachment.Flags().StringVar(&attOut, "output-file", "", "write to this path")
+
 	retry := &cobra.Command{
 		Use:   "retry <approval-id>",
 		Short: "Put a failed send back in the queue",
@@ -450,7 +515,7 @@ approval. Read only: a person changes it in the mailbox settings.`),
 		},
 	}
 
-	c.AddCommand(list, count, show, wait, policy, edit, revise, approve, reject, retry)
+	c.AddCommand(list, count, show, wait, policy, attachment, edit, revise, approve, reject, retry)
 	return c
 }
 
@@ -524,6 +589,14 @@ func (a *App) staleRevisionError(c *cobra.Command, err error, mb, id string, sen
 // from whichever readable mailbox holds it (falling back to the default
 // mailbox on a deployment without the lookup route).
 func (a *App) getApproval(c *cobra.Command, id string) (*api.Approval, error) {
+	item, err := a.findApproval(c, id)
+	if err == nil && item != nil {
+		item.ApprovalURL = a.absoluteLink(item.ApprovalURL)
+	}
+	return item, err
+}
+
+func (a *App) findApproval(c *cobra.Command, id string) (*api.Approval, error) {
 	if !a.mailboxExplicit {
 		item, err := a.Client.FindApproval(a.Ctx(c), id)
 		if err == nil {
@@ -558,6 +631,10 @@ func (a *App) emitDecision(item *api.Approval, expired bool) error {
 			WithRemediation("ask the user whether to send it again")
 	case item.Status == "pending" || item.Status == "sending":
 		_ = a.emit(res)
+		if item.Status == "pending" && item.ApprovalURL != "" {
+			a.Out.Info("a person approves it here:")
+			a.Out.Info("%s", item.ApprovalURL)
+		}
 		e := fail.New(fail.Network, "APPROVAL_PENDING", "still waiting for a person to decide").
 			WithRemediation("give the user the approval_url, then run `cloudmail approval wait %s` again", item.ID)
 		e.Retryable = true

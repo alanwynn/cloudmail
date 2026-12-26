@@ -21,7 +21,7 @@ Only a signed-in person can change the mode, in the app under Mailbox settings, 
 Two more rules apply in every mode except `draft_only`:
 
 - A mailbox has a **skip-approval list** of addresses and domains. A send where every recipient is on the list goes straight out, even in `approve` mode.
-- A send that follows a read the injection detector flagged is always held, whatever the mode. Its `reason` is `injection_suspected`.
+- When an agent opens an email or a conversation, cloudmail checks it for text that tries to steer AI. A send that follows a read that was flagged, or could not be fully checked, is held for approval, in `auto` mode too. Its `reason` is `injection_suspected`. No check catches everything, so keep approval on.
 
 ## Check what will happen
 
@@ -58,14 +58,14 @@ curl "{{BASE_URL}}/api/v1/send-policies" \
   "approval_url": "{{BASE_URL}}/mail/support%40example.com/approvals?id=apr_0123456789abcdef0123",
   "expires_at": "2026-12-01T12:00:00.000Z",
   "reason": "approval_required",
-  "message": "Not sent yet. This mailbox requires the user to approve agent sends. Tell the user it is waiting in Pending approval; do not retry or send it another way."
+  "message": "Not sent yet. This mailbox requires the user to approve agent sends. Give the user approval_url: it opens this message in its conversation, where they approve or reject it. Do not retry or send it another way."
 }
 ```
 
 The status code is `202`, the same as an accepted send, so branch on `status`. Then:
 
 - Treat it as success that is waiting. Do not retry, and do not try another route to send the same message.
-- Give `approval_url` to the person who should decide. It opens the held send in the app.
+- Give `approval_url` to the person who should decide. It is a full link to your deployment's app (`APP_URL`, or the address people sign in on), or to the host your request used while neither is known. It opens the held message inside its conversation, under the messages it answers, with Approve and Reject on it. A single pending message also has Edit. Someone who is signed out signs in first and lands on it.
 - A hold expires 7 days after it was created. Approving an expired one answers `410`.
 
 What is stored is the fully composed message: the body, the recipients and the attachments. Approving sends exactly that. Only open and click tracking is added at send time.
@@ -121,7 +121,7 @@ curl "{{BASE_URL}}/api/v1/mailboxes/support@example.com/approvals/apr_0123456789
 | `sent` | Approved and accepted by the mail provider. `sent_messages` lists the Sent copy and the provider's id. |
 | `rejected` | A person rejected it. `note` may say why. Nothing was sent. |
 | `failed` | The provider refused it before accepting. It was not sent and can be retried. |
-| `sent_unconfirmed` | A timeout or an ambiguous error. It may have been delivered, so it is final and is never sent again. |
+| `sent_unconfirmed` | A timeout or an ambiguous error. It may have been delivered, so it is final and is never sent again by itself. A single message also waits in its mailbox for a person to decide; bulk and calendar mail does not. |
 
 Other read calls, all with the `mail:read` scope:
 
@@ -183,6 +183,6 @@ The response is `{"approval": {...}, "result": {...}}`. If the send was revised 
 | --- | --- |
 | `409` | Already decided, or revised since the revision you named. |
 | `410` | The hold expired. |
-| `502` | Approved, but the provider refused the message. The approval is now `failed`. |
+| `502` | Approved, but the provider refused the message. The approval is now `failed`. With `code: send_unconfirmed`, the provider gave no clear answer: the approval is `sent_unconfirmed`, the message may have been sent, so don't send it again. |
 
 Every hold, send, refusal, approval and rejection is written to the mailbox's access log, with the user and the token that acted.

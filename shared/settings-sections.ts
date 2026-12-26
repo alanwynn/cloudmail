@@ -19,6 +19,7 @@ export type SettingsSectionId =
 	| "groups"
 	| "access-log"
 	| "webhooks"
+	| "integrations"
 	| "agent-inboxes"
 	| "branding"
 	| "sending"
@@ -55,26 +56,27 @@ export interface SettingsViewer {
 
 const ALL: SettingsSectionMeta[] = [
 	{ id: "account", group: "You", label: "Account & security", save: "form" },
-	{ id: "preferences", group: "You", label: "Appearance & display", save: "autosave" },
-	{ id: "notifications", group: "You", label: "Notifications", save: "autosave" },
-	{ id: "auto-draft", group: "You", label: "Automatic draft replies", save: "autosave" },
+	{ id: "preferences", group: "You", label: "Appearance", save: "autosave" },
+	{ id: "notifications", group: "You", label: "Push notifications", save: "autosave" },
+	{ id: "auto-draft", group: "You", label: "Auto drafts", save: "autosave" },
 	{ id: "assistant", group: "You", label: "AI assistant", save: "autosave" },
-	{ id: "users", group: "Workspace", label: "Users & invites", save: "form" },
+	{ id: "users", group: "Workspace", label: "Users", save: "form" },
 	{ id: "access", group: "Workspace", label: "Mailbox access", save: "form" },
 	{ id: "groups", group: "Workspace", label: "Groups", save: "form" },
 	{ id: "access-log", group: "Workspace", label: "Access log", save: "autosave" },
 	{ id: "domains", group: "Workspace", label: "Domains", save: "autosave" },
-	{ id: "cloudflare", group: "Workspace", label: "Cloudflare connection", save: "form" },
+	{ id: "cloudflare", group: "Workspace", label: "Cloudflare", save: "form" },
 	{ id: "branding", group: "Workspace", label: "App branding", save: "form" },
 	{ id: "licence", group: "Workspace", label: "Licence", save: "form" },
-	{ id: "privacy", group: "Workspace", label: "Privacy & retention", save: "form" },
+	{ id: "privacy", group: "Workspace", label: "Privacy", save: "form" },
 	{ id: "status", group: "Workspace", label: "System status", save: "autosave" },
-	{ id: "sending", group: "Sending", label: "Sending & notifications", save: "autosave" },
+	{ id: "sending", group: "Sending", label: "Undo send & alerts", save: "autosave" },
 	{ id: "suppressions", group: "Sending", label: "Suppressions", save: "form" },
 	{ id: "products", group: "Sending", label: "Products", save: "form" },
 	{ id: "ai-providers", group: "AI & developers", label: "AI providers", save: "form" },
 	{ id: "agent-inboxes", group: "AI & developers", label: "Agent inboxes", save: "form" },
 	{ id: "webhooks", group: "AI & developers", label: "Webhooks", save: "form" },
+	{ id: "integrations", group: "AI & developers", label: "Integrations", save: "form" },
 ];
 
 const ADMIN_ONLY = new Set<SettingsSectionId>([
@@ -99,7 +101,8 @@ export function visibleSections(viewer: SettingsViewer): SettingsSectionMeta[] {
 	return ALL.filter((s) => {
 		if (s.id === "account") return viewer.passwordMode;
 		if (s.id === "users") return viewer.isAdmin && viewer.passwordMode;
-		if (s.id === "webhooks") return viewer.isAdmin || viewer.managesSomeMailbox;
+		// Integrations need the same authority as webhooks.
+		if (s.id === "webhooks" || s.id === "integrations") return viewer.isAdmin || viewer.managesSomeMailbox;
 		if (ADMIN_ONLY.has(s.id)) return viewer.isAdmin;
 		return true;
 	});
