@@ -11,11 +11,14 @@ import (
 // shared/webhooks.ts; the server rejects anything else.
 var WebhookEvents = []string{
 	"message.received",
+	"message.reply_received",
 	"message.sent",
 	"message.delivery_failed",
+	"message.delivery_unconfirmed",
 	"message.bounced",
 	"message.opened",
 	"message.clicked",
+	"followup.due",
 	"deliverability.warning",
 	"usage.budget_exceeded",
 }
@@ -40,6 +43,8 @@ type Webhook struct {
 	ConsecutiveFailures int      `json:"consecutiveFailures"`
 	LastSuccessAt       *int64   `json:"lastSuccessAt"`
 	LastFailureAt       *int64   `json:"lastFailureAt"`
+	// Engine is "shard" (its own queue) or "legacy" (the shared queue); empty before 1.31.0.
+	Engine string `json:"engine,omitempty"`
 }
 
 // WebhookWithSecret is the response to create and rotate-secret.

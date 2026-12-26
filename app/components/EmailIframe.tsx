@@ -4,7 +4,7 @@
 import DOMPurify from "dompurify";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useThemeStore } from "~/hooks/useThemeStore";
-import { buildEmailDocument } from "~/lib/email-document";
+import { buildEmailDocument, MAX_FRAME_HEIGHT } from "~/lib/email-document";
 
 /*
  * The document itself — its CSS, its CSP, the fit-and-measure script — moved to
@@ -35,6 +35,13 @@ interface EmailIframeProps {
 	 * quote chain reads better tighter than a top-level message.
 	 */
 	padding?: string;
+	/**
+	 * With `autoSize`, the tallest the frame may grow. Past it the frame stops
+	 * following the content and scrolls inside instead. A frame as tall as its
+	 * content has the message as its viewport, so a body sized in viewport units
+	 * would otherwise grow the frame on every height report. Unset: no cap.
+	 */
+	maxHeight?: number;
 }
 
 /**
@@ -73,9 +80,27 @@ export default function EmailIframe({
 	autoSize,
 	allowRemoteImages = false,
 	padding,
+	maxHeight,
 }: EmailIframeProps) {
 	const iframeRef = useRef<HTMLIFrameElement>(null);
 	const [height, setHeight] = useState(autoSize ? 100 : 0);
+	/*
+	 * Every document gets a frame of its own (the `key` below), never a second
+	 * `srcdoc` in the same one. Chromium loses the layout of a document that
+	 * replaces another before that one has loaded: every size in it is 0, so it
+	 * stays blank and reports only its padding as its height. Two sets within
+	 * about 20 ms are enough, such as a theme that settles as a message opens.
+	 */
+	const [doc, setDoc] = useState<{ id: number; html: string } | null>(null);
+	// Reached the cap: from here the frame is fixed at it and scrolls inside.
+	const capped = !!autoSize && maxHeight !== undefined && height >= maxHeight;
+	const sizing = autoSize && !capped;
+	// A new body starts measuring again: a short revision of a capped message sizes to its content.
+	const [sizedBody, setSizedBody] = useState(body);
+	if (sizedBody !== body) {
+		setSizedBody(body);
+		if (capped) setHeight(100);
+	}
 	// The frame is a separate document, so it inherits nothing from the host page
 	// and has to be told which theme to render.
 	const resolvedTheme = useThemeStore((state) => state.resolvedTheme);
@@ -93,10 +118,14 @@ export default function EmailIframe({
 				typeof event.data.height === "number" &&
 				event.data.height > 0
 			) {
-				setHeight(event.data.height);
+				// Clamped here as well as in the frame: the frame runs the sender's
+				// document, so its word on how tall it is cannot be the only bound.
+				// A caller's own cap (approvals) applies on top.
+				const reported = Math.min(Math.ceil(event.data.height), MAX_FRAME_HEIGHT);
+				setHeight(maxHeight === undefined ? reported : Math.min(reported, maxHeight));
 			}
 		},
-		[autoSize],
+		[autoSize, maxHeight],
 	);
 
 	useEffect(() => {
@@ -105,8 +134,7 @@ export default function EmailIframe({
 	}, [handleMessage]);
 
 	useEffect(() => {
-		const iframe = iframeRef.current;
-		if (!iframe || !body) return;
+		if (!body) return;
 
 		const cleanBody = DOMPurify.sanitize(body, {
 			USE_PROFILES: { html: true },
@@ -119,22 +147,23 @@ export default function EmailIframe({
 
 		// Use srcdoc so the iframe is truly sandboxed (no same-origin access).
 		// We can't use doc.write() because that requires allow-same-origin.
-		iframe.srcdoc = buildEmailDocument({
+		const html = buildEmailDocument({
 			cleanBody,
-			autoSize,
+			autoSize: sizing,
 			allowRemoteImages,
 			padding,
 			theme: resolvedTheme === "dark" ? "dark" : "light",
 		});
+		setDoc((current) => (current?.html === html ? current : { id: (current?.id ?? 0) + 1, html }));
 		// `resolvedTheme` is a dependency: the document is a string baked at effect
-		// time, so switching theme has to rebuild and reassign `srcdoc`.
-	}, [body, autoSize, allowRemoteImages, padding, resolvedTheme]);
-
-
+		// time, so switching theme has to rebuild it.
+	}, [body, sizing, allowRemoteImages, padding, resolvedTheme]);
 
 	return (
 		<iframe
+			key={doc?.id ?? 0}
 			ref={iframeRef}
+			srcDoc={doc?.html}
 			className="block w-full border-0"
 			style={autoSize ? { height: `${height}px` } : { height: "100%" }}
 			/*

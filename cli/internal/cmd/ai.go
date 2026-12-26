@@ -24,7 +24,7 @@ also add their own gateway (any OpenAI- or Anthropic-compatible endpoint) and
 route each feature to one of its models.`,
 		"cloudmail ai status",
 		"cloudmail ai models list --task text",
-		"cloudmail ai route agent_chat @cf/moonshotai/kimi-k2.6 --provider workers-ai",
+		"cloudmail ai route agent_chat @cf/openai/gpt-oss-120b --provider workers-ai",
 		"cloudmail ai provider list",
 	)
 	c.AddCommand(aiStatusCommand(a), aiModelsCommand(a), aiRouteCommand(a), newAIProviderCommand(a))
@@ -319,7 +319,7 @@ embed.
 }
 
 func aiProviderRoute(a *App) *cobra.Command {
-	var def, fallback, embeddings string
+	var def, fallback, embeddings, scanner string
 	c := &cobra.Command{
 		Use:   "route [<role>=<model>...]",
 		Short: "Choose the model each AI feature uses",
@@ -339,7 +339,7 @@ one does not, nothing is saved and each problem is printed as "role: reason"
 			"cloudmail ai provider route ask_answer= --embeddings workers-ai",
 		),
 		RunE: func(c *cobra.Command, args []string) error {
-			p := api.AIRoutingPatch{Embeddings: embeddings}
+			p := api.AIRoutingPatch{Embeddings: embeddings, InjectionScanner: scanner}
 			if len(args) > 0 {
 				p.Models = map[string]*string{}
 			}
@@ -383,6 +383,7 @@ one does not, nothing is saved and each problem is printed as "role: reason"
 	f.StringVar(&def, "default", "", `model for every role without its own (--default "" clears it)`)
 	f.StringVar(&fallback, "fallback", "", "retry a failed gateway call once on Workers AI: on or off")
 	f.StringVar(&embeddings, "embeddings", "", "semantic search vectors: gateway, workers-ai or off")
+	f.StringVar(&scanner, "injection-check", "", "prompt-injection check: gateway or workers-ai (made for it, finds more)")
 	return c
 }
 

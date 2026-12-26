@@ -26,6 +26,8 @@ import {
 } from "./events-hub";
 import { decodeGrant, grantHeader } from "./events";
 import { createRevalidator } from "./events-auth";
+import { webhookStub } from "./webhooks";
+import { alarmRunCompleted, armAlarm } from "../durableObject/alarm";
 
 /** Bytes an SSE stream may queue before the client counts as too slow. */
 const SSE_HIGH_WATER = 256 * 1024;
@@ -33,6 +35,8 @@ const SSE_HIGH_WATER = 256 * 1024;
 export class EventsDO extends DurableObject<Env> {
 	declare __DURABLE_OBJECT_BRAND: never;
 	private hub!: EventsHub;
+	/** When this object last told the gate a client connected (ms). */
+	private gateTouchedAt = 0;
 
 	constructor(ctx: DurableObjectState, env: Env) {
 		super(ctx, env);
@@ -65,6 +69,7 @@ export class EventsDO extends DurableObject<Env> {
 
 		const admitted = this.hub.admit(grant);
 		if (!admitted.ok) return Response.json({ error: admitted.error }, { status: admitted.status });
+		this.touchGate();
 		const since = parseCursor(url.searchParams.get("since") ?? request.headers.get("last-event-id"));
 
 		if (url.pathname === "/ws") {
@@ -128,8 +133,36 @@ export class EventsDO extends DurableObject<Env> {
 		});
 	}
 
+	/**
+	 * Mailboxes feed this stream only while the automation gate says a client
+	 * connected in the last day (see ../../shared/automation-gate.ts). A
+	 * connection renews that; asked at most hourly from here, and the webhook
+	 * object writes only when half the window is gone.
+	 */
+	private touchGate(): void {
+		const now = Date.now();
+		if (now - this.gateTouchedAt < 60 * 60 * 1000) return;
+		const hooks = webhookStub(this.env);
+		if (!hooks) return;
+		this.gateTouchedAt = now;
+		this.ctx.waitUntil(
+			hooks.touchStream().then(
+				() => {},
+				(e) => {
+					this.gateTouchedAt = 0;
+					console.error("automation gate: stream touch failed:", (e as Error).message);
+				},
+			),
+		);
+	}
+
+	/**
+	 * Through the shared helper, not "set it when none is recorded": a recorded
+	 * time that is long overdue and was not delivered would otherwise stop the
+	 * heartbeat for good. See ../durableObject/alarm.ts.
+	 */
 	private async armHeartbeat(): Promise<void> {
-		if ((await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(Date.now() + EPOCH_POLL_MS);
+		await armAlarm(this.ctx, Date.now() + EPOCH_POLL_MS);
 	}
 
 	/**
@@ -143,6 +176,7 @@ export class EventsDO extends DurableObject<Env> {
 		this.hub.tick(now);
 		this.hub.prune(now);
 		if (this.hub.hasConnections()) await this.ctx.storage.setAlarm(now + EPOCH_POLL_MS);
+		await alarmRunCompleted(this.ctx);
 	}
 
 	async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {

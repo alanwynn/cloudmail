@@ -38,6 +38,7 @@ import {
 	type TrialDeps,
 } from "../workers/lib/licence";
 import { isLicenceExempt, licenceGate, licenceGateDeps } from "../workers/lib/licence-gate";
+import { withPlainAddress } from "../workers/lib/request-address";
 import { preSend } from "../workers/lib/pre-send";
 import { DEV_KEY_ID, LICENCE_KEYS, PRODUCTION_KEY_ID, onlyDevKey, verificationJwks } from "../shared/licence-keys";
 import {
@@ -874,6 +875,42 @@ describe("free trial", () => {
 		expect((await call("/api/v1/mailboxes")).status).toBe(200);
 	});
 
+	it("gives equivalent addresses the same answer: on trial, ended, licensed", async () => {
+		const e = { ...env, AUTH_STORE: { idFromName: () => "g", get: () => rpc } } as unknown as Env;
+		invalidateLicenceCache(e);
+		const server = trialServer();
+		licenceGateDeps.deps = () => trialDeps({ fetch: server.fetch });
+		const app = new Hono<any>();
+		// What the auth gate leaves: a sign-in method for a signed-in caller, none for the public reads it lets through.
+		app.use("*", async (c, next) => {
+			if (c.req.header("x-test-signed-in")) c.set("authMethod", "session");
+			return next();
+		});
+		app.use("*", licenceGate);
+		app.all("*", (c) => c.json({ ok: true }));
+		const ctx = { waitUntil: () => {}, passThroughOnException: () => {} } as unknown as ExecutionContext;
+		const serve = withPlainAddress<Env, ExecutionContext>((r, en, cx) => app.fetch(r, en, cx));
+		const call = (path: string, signedIn = true) => serve(new Request(`https://${HOST}${path}`, { headers: signedIn ? { "x-test-signed-in": "1" } : {} }), e, ctx);
+
+		const work = ["/api/v1/mailboxes", "/%61pi/v1/mailboxes", "/api/v1/m%61ilboxes", "/api/v1/mailboxes/support%40example.com/emails"];
+		const activate = ["/api/v1/licence", "/api/v1/licenc%65", "/api/auth/state"];
+		const statuses = async (paths: string[]) => Promise.all(paths.map(async (p) => (await call(p)).status));
+
+		expect((await call("/api/v1/mailboxes")).status).toBe(200);
+		expect(await statuses(work)).toEqual(work.map(() => 200));
+
+		clock += 7 * DAY;
+		invalidateLicenceCache(e);
+		expect(await statuses(work)).toEqual(work.map(() => 402));
+		// The way out stays open.
+		expect(await statuses(activate)).toEqual(activate.map(() => 200));
+
+		await storeValid();
+		invalidateLicenceCache(e);
+		expect(await statuses(work)).toEqual(work.map(() => 200));
+		expect(await statuses(activate)).toEqual(activate.map(() => 200));
+	});
+
 	it("0033_licence_trial_checks follows 0032_licence_trial, and the trial row is separate from the licence row", async () => {
 		const i = AUTH_MIGRATION_NAMES.indexOf("0033_licence_trial_checks");
 		expect(AUTH_MIGRATION_NAMES[i - 1]).toBe("0032_licence_trial");
@@ -1081,19 +1118,30 @@ describe("background work while locked", () => {
 		const bucket = { get: vi.fn(async () => null), list: vi.fn(async () => ({ objects: [], truncated: false })) };
 		const e = { ...env, BUCKET: bucket, AUTH_STORE: { idFromName: () => "g", get: () => rpc } } as unknown as Env;
 		invalidateLicenceCache(e);
-		expect(await dispatchDueSequenceEmails(e)).toEqual({ sent: 0, skipped: 0, suppressed: 0, failed: 0 });
+		expect(await dispatchDueSequenceEmails(e)).toEqual({ sent: 0, unclear: 0, skipped: 0, suppressed: 0, failed: 0 });
 		expect(bucket.list).not.toHaveBeenCalled();
 	});
 
 	it("webhook drain claims nothing and parks the alarm (no busy loop)", () => {
 		const src = readFileSync(join(ROOT, "workers/lib/webhooks-do.ts"), "utf8");
-		const drain = src.slice(src.indexOf("private async drain()"), src.indexOf("private async rearm()"));
+		const drain = src.slice(src.indexOf("private async drain()"), src.indexOf("// ── Delivery shards"));
 		const guard = drain.indexOf("backgroundLocked(this.env)");
 		expect(guard).toBeGreaterThan(-1);
-		expect(guard).toBeLessThan(drain.indexOf("claimDue"));
-		expect(drain.slice(guard, drain.indexOf("try {"))).toMatch(/setAlarm\(Date\.now\(\) \+ LICENCE_PAUSE_MS\)[\s\S]*return;/);
-		const sendNow = src.slice(src.indexOf("private async sendNow("), src.indexOf("private async drain()"));
-		expect(sendNow.indexOf("backgroundLocked")).toBeLessThan(sendNow.indexOf("claimOne"));
+		// Claims happen in the engine's drainDue, after the guard.
+		expect(guard).toBeLessThan(drain.indexOf("drainDue"));
+		// Locked: deliveries wait LICENCE_PAUSE_MS (rearm uses lockedUntil), other alarm work still runs.
+		expect(drain.slice(guard, drain.indexOf("try {"))).toMatch(/lockedUntil = Date\.now\(\) \+ LICENCE_PAUSE_MS[\s\S]*return;/);
+		expect(src).toMatch(/Math\.max\(at, this\.lockedUntil\)/);
+		// A manual send checks the lock before it claims (./webhook-engine.ts).
+		const engine = readFileSync(join(ROOT, "workers/lib/webhook-engine.ts"), "utf8");
+		const sendNow = engine.slice(engine.indexOf("async sendNow("), engine.indexOf("async attempt("));
+		expect(sendNow.indexOf("this.locked()")).toBeGreaterThan(-1);
+		expect(sendNow.indexOf("this.locked()")).toBeLessThan(sendNow.indexOf("claimOne"));
+		// An endpoint's own queue parks too, before it reads or sends anything.
+		const shard = readFileSync(join(ROOT, "workers/lib/webhook-shard.ts"), "utf8");
+		const pass = shard.slice(shard.indexOf("private async passOnce()"), shard.indexOf("private async armAt("));
+		expect(pass.indexOf("locked()")).toBeLessThan(pass.indexOf("drainDue"));
+		expect(pass.slice(pass.indexOf("locked()"), pass.indexOf("refresh("))).toMatch(/setAlarm\(Date\.now\(\) \+ SHARD_LOCKED_RETRY_MS\)[\s\S]*return;/);
 	});
 
 	it("an agent socket opened before the lock refuses the next turn; auto-draft and follow-ups idle", () => {

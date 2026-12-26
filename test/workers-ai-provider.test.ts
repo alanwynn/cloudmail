@@ -14,6 +14,7 @@ import {
 	FALLBACK_CATALOGUE,
 	WORKERS_AI_DEFAULTS,
 	checkWorkersAiPick,
+	INJECTION_FALLBACK_MODEL,
 	contextLabel,
 	filterByTask,
 	modelsForRole,
@@ -202,6 +203,14 @@ describe("picking a Workers AI model for a role", () => {
 
 	it("lets the admin pick the injection scanner's model like any text role", () => {
 		expect(pick("injection_scanner", "@cf/acme/chat-1.0")).toEqual({ ok: true });
+	});
+
+	it("keeps decision models for the scanner, and only the one it was measured with", () => {
+		const verdict = (role: Parameters<typeof checkWorkersAiPick>[0], id: string) => checkWorkersAiPick(role, { model: unlistedModel(id, role), current: WORKERS_AI_DEFAULTS[role] });
+		expect(verdict("injection_scanner", "@cf/cloudflare/clef-2")).toEqual({ ok: true });
+		for (const id of ["@cf/cloudflare/clef-flash", "@cf/cloudflare/clef", "@cf/cloudflare/clairic-flash"]) expect(verdict("injection_scanner", id), id).toMatchObject({ ok: false, reason: expect.stringMatching(/can't write text/) });
+		expect(verdict("summary", "@cf/cloudflare/clef-2")).toMatchObject({ ok: false, reason: expect.stringMatching(/can't write text/) });
+		expect(verdict("injection_scanner", INJECTION_FALLBACK_MODEL)).toMatchObject({ ok: false, reason: expect.stringMatching(/already falls back/) });
 	});
 
 	it("embeddings: only the index's size, and a change needs the re-index confirmation", () => {
@@ -406,6 +415,15 @@ describe("settings routes", () => {
 		});
 	});
 
+	it("never stores the scanner's default, which an earlier version would ask to chat", async () => {
+		expect((await route({ injection_scanner: "@cf/acme/chat-1.0" })).status).toBe(200);
+		expect(stored()!.workersAi.models.injection_scanner).toBe("@cf/acme/chat-1.0");
+		const res = await route({ injection_scanner: WORKERS_AI_DEFAULTS.injection_scanner });
+		expect(res.status).toBe(200);
+		expect(stored()!.workersAi.models.injection_scanner).toBeUndefined();
+		expect((await json(res)).workersAi.roles.find((r: { role: string }) => r.role === "injection_scanner")).toMatchObject({ modelId: "@cf/cloudflare/clef-2", source: "default" });
+	});
+
 	it("saves a valid pick additively in ai/providers.json, audits it, and the router uses it", async () => {
 		const res = await route({ agent_chat: "@cf/acme/agent-2.2" });
 		expect(res.status).toBe(200);
@@ -509,20 +527,25 @@ describe("settings routes", () => {
 	});
 
 	it("the catalogue route filters by task and flags an unlisted role model with its successor", async () => {
+		// The admin picked a model that Cloudflare has since dropped from its catalogue.
+		catalogue = LIVE;
+		expect((await route({ agent_chat: "@cf/acme/agent-2.2" })).status).toBe(200);
+		const before = stored();
 		catalogue = {
 			source: "live",
 			fetchedAt: "2026-10-29T00:00:00.000Z",
-			models: normaliseCatalogue([...CATALOGUE_ROWS, row("@cf/moonshotai/kimi-k2.6", "Text Generation", { function_calling: "true" })]),
+			models: normaliseCatalogue(CATALOGUE_ROWS.filter((r) => r.name !== "@cf/acme/agent-2.2")),
 		};
+		resetAiProvidersCache();
 		const res = await admin()("/api/v1/ai/providers/workers-ai/models?task=Text%20Embeddings");
 		const body = await json(res);
 		expect(body.models.every((m: { task: string }) => m.task === "Text Embeddings")).toBe(true);
 		const agent = body.roles.find((r: { role: string }) => r.role === "agent_chat");
-		expect(agent).toMatchObject({ modelId: "@cf/moonshotai/kimi-k2.5", unlisted: { successor: "@cf/moonshotai/kimi-k2.6" } });
+		expect(agent).toMatchObject({ modelId: "@cf/acme/agent-2.2", unlisted: { successor: "@cf/acme/agent-2.3-code" } });
 		// Listed defaults carry no warning.
 		expect(body.roles.find((r: { role: string }) => r.role === "embeddings").unlisted).toBeNull();
 		// Never switched automatically.
-		expect(stored()).toBeNull();
+		expect(stored()).toEqual(before);
 	});
 
 	describe("authz", () => {

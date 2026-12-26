@@ -159,6 +159,11 @@ export interface Attachment {
 	content_id?: string;
 	disposition?: string;
 	/**
+	 * Where the message frame loads an inline image from: a signed path, since
+	 * the frame sends no session cookie. `cid:` images resolve to this.
+	 */
+	url?: string;
+	/**
 	 * True when the part was refused at delivery and no blob was stored.
 	 *
 	 * Arrives as SQLite's 0/1, so read it as truthy rather than `=== true`.
@@ -333,7 +338,8 @@ export interface Signature {
 export interface ScheduledSend {
 	email_id: string;
 	send_at: string;
-	status: "pending" | "sent" | "failed";
+	/** `unconfirmed`: the provider gave no clear answer; a person decides (see UnconfirmedSendsNotice). */
+	status: "pending" | "sending" | "sent" | "failed" | "unconfirmed";
 	attempts: number;
 	last_error: string | null;
 	subject: string | null;
@@ -350,4 +356,74 @@ export interface BlockedSender {
 	pattern: string;
 	reason: string | null;
 	created_at: string;
+}
+
+/** One stored message an unsaved rule would match (`POST /rules/preview`). */
+export interface RulePreviewMatch {
+	emailId: string;
+	subject: string;
+	sender: string;
+	date: string | null;
+	/** What the rule would do to it. */
+	outcome?: {
+		folder?: string;
+		labelIds: string[];
+		markRead: boolean;
+		star: boolean;
+		priority?: "high" | "low";
+		muteThread: boolean;
+		skipAutoDraft?: boolean;
+		jobs: { type: "forward" | "copy_to_mailbox" | "notify"; target: string; ruleId: string }[];
+	};
+}
+
+/** What `POST /rules/preview` answers: matches among the newest `scanned` messages. */
+export interface RulePreview {
+	scanned: number;
+	matches: RulePreviewMatch[];
+}
+
+/**
+ * A forward address just added, or named by a settings save: whether it still
+ * has to confirm, and why the confirmation email could not be sent if it failed.
+ */
+export interface ForwardAddressRequest {
+	address: string;
+	status: "pending" | "verified";
+	confirmation_error?: string;
+}
+
+/** One message a saved rule matched (`GET /rules/{id}/runs`), newest first. */
+export interface RuleRun {
+	ruleId: string;
+	emailId: string;
+	subject: string | null;
+	sender: string | null;
+	/** What the rule did: action types, `forward:<address>` / `copy_to_mailbox:<mailbox>` for jobs. */
+	actions: string[];
+	at: string;
+}
+
+/** Why a saved rule does or does not match one stored message (`POST /rules/{id}/test`). */
+export interface RuleTest {
+	rule_id: string;
+	email_id: string;
+	matched: boolean;
+	enabled: boolean;
+	trigger: import("shared/rules").RuleTrigger;
+	match_type: "all" | "any";
+	triggerMatched: boolean;
+	conditions: { condition: import("shared/rules").RuleCondition; matched: boolean }[];
+	unless: { condition: import("shared/rules").RuleCondition; matched: boolean }[];
+	/** What the rule would do to the message; null when it does not match. */
+	outcome: {
+		folder?: string;
+		labelIds: string[];
+		markRead: boolean;
+		star: boolean;
+		priority?: "high" | "low";
+		muteThread: boolean;
+		skipAutoDraft: boolean;
+		jobs: { type: "forward" | "copy_to_mailbox"; target: string; ruleId: string }[];
+	} | null;
 }
