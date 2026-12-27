@@ -36,7 +36,9 @@ import {
 	type TriageCorrection,
 	type TriagePresetKey,
 } from "../../shared/ai-triage";
+import { sameOrganization } from "../../shared/domain-safety";
 import { BULK_LIMIT, chunkIds, placeholders } from "./bulk";
+import { senderAuthFlag } from "./derived";
 import { trashOnly } from "./trash";
 import * as features from "./features";
 
@@ -245,7 +247,7 @@ export interface ApplyOutcome {
 	/** Folder a moving label filed the message in. */
 	moved?: string | null;
 	/** Why a moving label left the message where it was. */
-	kept?: "low_confidence" | "known_contact";
+	kept?: "low_confidence" | "known_contact" | "own_domain";
 	skipped?: "missing" | "excluded" | "rule";
 }
 
@@ -275,6 +277,42 @@ export function isKnownCorrespondence(ctx: DurableObjectState, emailId: string):
 		if (repliesToUs) return true;
 	}
 	return false;
+}
+
+/**
+ * This mailbox's address while triage works on `emailId`. An alarm has no
+ * `ctx.id.name`, so the queue row (written with the address when the message
+ * arrived) is read first; a backfill call from the Worker has the name.
+ */
+function mailboxAddressFor(ctx: DurableObjectState, emailId: string): string | null {
+	const queued = ctx.storage.sql
+		.exec(`SELECT mailbox_id FROM triage_queue WHERE email_id = ? LIMIT 1`, emailId)
+		.toArray()[0] as { mailbox_id: string | null } | undefined;
+	const address = queued?.mailbox_id ?? (ctx.id as { name?: string }).name ?? "";
+	return address.includes("@") ? address.trim().toLowerCase() : null;
+}
+
+/**
+ * Whether the message came from the mailbox's own organisation and passed
+ * sender authentication at our MX: the product's own notifications (sign-ups,
+ * payments, alerts) and colleagues. No one writes back to a notification, so
+ * `isKnownCorrespondence` never covers it, and a model reads "payment
+ * received" or "new account" as spam. Mail like that is never moved by an AI
+ * label. A forged From on the same domain fails authentication and is not
+ * covered. "Own" is the registrable domain of the mailbox's address.
+ */
+export function isOwnAuthenticatedMail(ctx: DurableObjectState, emailId: string): boolean {
+	const mailbox = mailboxAddressFor(ctx, emailId);
+	if (!mailbox) return false;
+	const row = ctx.storage.sql
+		.exec(`SELECT sender, sender_auth, raw_headers FROM emails WHERE id = ?`, emailId)
+		.toArray()[0] as { sender: string | null; sender_auth: number | null; raw_headers: string | null } | undefined;
+	const sender = (row?.sender ?? "").trim().toLowerCase();
+	const at = sender.lastIndexOf("@");
+	if (!row || at < 0) return false;
+	if (!sameOrganization(sender.slice(at + 1), mailbox.slice(mailbox.lastIndexOf("@") + 1))) return false;
+	// Rows from before migration 48 have no stored flag; derive it the same way.
+	return (row.sender_auth ?? senderAuthFlag(row.raw_headers, sender)) === 1;
 }
 
 /**
@@ -318,6 +356,7 @@ export function applyTriage(
 	let kept: ApplyOutcome["kept"];
 	// Checked once, outside the loop: a move needs it, a plain label does not.
 	let known: boolean | null = null;
+	let own: boolean | null = null;
 	const movable = row.folder_id === Folders.INBOX || row.folder_id === Folders.SCREENER;
 	ctx.storage.transactionSync(() => {
 		for (const labelId of new Set(labelIds)) {
@@ -349,6 +388,8 @@ export function applyTriage(
 					kept = "low_confidence";
 				} else if ((known ??= isKnownCorrespondence(ctx, emailId))) {
 					kept = "known_contact";
+				} else if (source === "ai" && (own ??= isOwnAuthenticatedMail(ctx, emailId))) {
+					kept = "own_domain";
 				} else {
 					const target = ctx.storage.sql
 						.exec(`SELECT id FROM folders WHERE id = ?`, label.move_to_folder)
@@ -585,6 +626,8 @@ export interface BackfillCandidate {
 	body: string | null;
 	raw_headers: string | null;
 	folder_id: string;
+	/** "retry" when an earlier step could not get an answer for it. */
+	triage_state: string | null;
 }
 
 /**
@@ -593,20 +636,21 @@ export interface BackfillCandidate {
  * Bounded three ways: the last `BACKFILL_DAYS`, the newest
  * `BACKFILL_MAX_MESSAGES` of those, and `limit` per step. Only Inbox and
  * Screener mail that triage has never seen and nobody has labelled, so a
- * person's own labels and every rule decision are left alone.
+ * person's own labels and every rule decision are left alone. Messages an
+ * earlier step failed on come last.
  */
 export function backfillCandidates(ctx: DurableObjectState, limit: number, now: Date = new Date()): BackfillCandidate[] {
 	return ctx.storage.sql
 		.exec(
-			`SELECT id, sender, sender_name, subject, body, raw_headers, folder_id FROM (
+			`SELECT id, sender, sender_name, subject, body, raw_headers, folder_id, triage_state FROM (
 				SELECT * FROM emails
 				 WHERE folder_id IN (?1, ?2) AND date >= ?3
 				 ORDER BY date DESC, id DESC
 				 LIMIT ?4
 			 ) recent
-			 WHERE triage_state IS NULL
+			 WHERE (triage_state IS NULL OR triage_state = 'retry')
 			   AND NOT EXISTS (SELECT 1 FROM email_labels el WHERE el.email_id = recent.id)
-			 ORDER BY date DESC, id DESC
+			 ORDER BY triage_state IS NOT NULL, date DESC, id DESC
 			 LIMIT ?5`,
 			Folders.INBOX,
 			Folders.SCREENER,
@@ -626,7 +670,7 @@ export function backfillRemaining(ctx: DurableObjectState, now: Date = new Date(
 				 ORDER BY date DESC, id DESC
 				 LIMIT ?4
 			 ) recent
-			 WHERE triage_state IS NULL
+			 WHERE (triage_state IS NULL OR triage_state = 'retry')
 			   AND NOT EXISTS (SELECT 1 FROM email_labels el WHERE el.email_id = recent.id)`,
 			Folders.INBOX,
 			Folders.SCREENER,

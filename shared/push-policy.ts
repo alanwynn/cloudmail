@@ -77,7 +77,7 @@ export const PushPrefsSchema = z
 				timeZone: TimeZone.nullable().default(null),
 			})
 			.strict()
-			.default({}),
+			.prefault({}),
 	})
 	.strict();
 
@@ -285,7 +285,7 @@ export function decideThrottle(
 
 // ── Payload ────────────────────────────────────────────────────────
 
-export type PushKind = "mail" | "approval" | "followup" | "test" | "webhook";
+export type PushKind = "mail" | "approval" | "followup" | "test" | "webhook" | "forwarding";
 export type PushActionId = "archive" | "read";
 
 /** What the service worker receives (inside the encrypted body). */

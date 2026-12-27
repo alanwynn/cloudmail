@@ -154,12 +154,12 @@ auto_draft, JSON mode for triage, a 1024-dimension embedding model for
 embeddings) and refuses it otherwise (exit 12, "role: reason").
 
 Changing embeddings re-indexes every mailbox's search: pass --confirm-reindex.
-The injection_scanner's model is fixed.
+The injection_scanner's default is made for that check; another model finds less.
 
 For a gateway's models use ` + "`cloudmail ai provider route`" + `.
 ` + personOnly),
 		Example: exampleBlock(
-			"cloudmail ai route agent_chat @cf/moonshotai/kimi-k2.6 --provider workers-ai",
+			"cloudmail ai route agent_chat @cf/openai/gpt-oss-120b --provider workers-ai",
 			"cloudmail ai route summary --reset --provider workers-ai",
 			"cloudmail ai route embeddings @cf/baai/bge-large-en-v1.5 --provider workers-ai --confirm-reindex",
 		),

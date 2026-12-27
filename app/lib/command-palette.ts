@@ -57,6 +57,8 @@ export interface PaletteItem {
 	title: string;
 	subtitle?: string;
 	keywords?: readonly string[];
+	/** Draw this mailbox's picture before the title. */
+	mailboxId?: string;
 	/** Shortcut keys to show, e.g. `["g", "i"]`. */
 	shortcut?: readonly string[];
 	run: PaletteRun;
@@ -78,6 +80,7 @@ const SETTINGS_KEYWORDS: Partial<Record<SettingsSectionId, readonly string[]>> =
 	access: ["permissions", "grants"],
 	"access-log": ["audit"],
 	webhooks: ["events", "http", "callbacks"],
+	integrations: ["discord", "slack", "telegram", "teams", "ntfy", "push", "chat", "notify", "adapters"],
 	branding: ["logo", "name", "colour", "color"],
 	sending: ["undo send", "desktop alerts", "sound"],
 	notifications: ["push", "phone", "mobile", "quiet hours", "vip", "alerts"],
@@ -102,7 +105,7 @@ export interface PaletteSource {
 	 * mail workspace, where no mail action can run.
 	 */
 	shortcutContext: ShortcutContext | null;
-	mailboxes: readonly { id: string; email: string; name?: string }[];
+	mailboxes: readonly { id: string; email: string; name?: string; look?: { name: string | null } | null }[];
 	/** Custom folders of the current mailbox. */
 	folders: readonly { id: string; name: string }[];
 	labels: readonly { id: string; name: string }[];
@@ -207,7 +210,7 @@ function navigation(source: PaletteSource): PaletteItem[] {
 			title: "AI labels and Screener",
 			subtitle: "Mailbox settings",
 			keywords: ["triage", "auto label", "split inbox", "tabs", "presets", "newsletters", "screener", "ai"],
-			run: { kind: "navigate", to: `${base}/settings#triage` },
+			run: { kind: "navigate", to: `${base}/settings/filtering#triage` },
 		});
 		for (const folder of source.folders) {
 			if ((SYSTEM_FOLDER_IDS as readonly string[]).includes(folder.id)) continue;
@@ -336,11 +339,14 @@ export function buildPaletteItems(source: PaletteSource): PaletteItem[] {
 
 	for (const mailbox of source.mailboxes) {
 		if (mailbox.id === source.mailboxId) continue;
+		// The internal name when it has one; the address then says which it is.
+		const title = mailbox.look?.name || mailbox.name || mailbox.email;
 		items.push({
 			id: `mailbox:${mailbox.id}`,
 			section: "Mailboxes",
-			title: mailbox.name && mailbox.name !== mailbox.email ? mailbox.name : mailbox.email,
-			subtitle: mailbox.email,
+			title,
+			subtitle: title === mailbox.email ? undefined : mailbox.email,
+			mailboxId: mailbox.id,
 			keywords: ["switch", "mailbox", "account"],
 			run: { kind: "navigate", to: `/mail/${enc(mailbox.id)}/inbox` },
 		});

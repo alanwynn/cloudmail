@@ -19,6 +19,7 @@ import MailSidebar from "~/components/mail/MailSidebar";
 import ShortcutHelp from "~/components/mail/ShortcutHelp";
 import { useKeyboardShortcuts } from "~/hooks/useKeyboardShortcuts";
 import { useMailboxLiveUpdates } from "~/hooks/useMailboxLiveUpdates";
+import SendNotices from "~/components/mail/SendNotices";
 import { useMailUrlSync } from "~/hooks/useMailUrlSync";
 import { useUIStore } from "~/hooks/useUIStore";
 import { cn } from "~/lib/utils";
@@ -55,7 +56,7 @@ export default function MailRoute() {
 	useMailbox(mailboxId);
 	useSignatures(mailboxId);
 	const { data: folders = [] } = useFolders(mailboxId);
-	const { pathname, search } = useLocation();
+	const { pathname, search, hash } = useLocation();
 
 	const {
 		isSidebarOpen,
@@ -86,7 +87,7 @@ export default function MailRoute() {
 	// the reader on a phone. See `useMailUrlSync`.
 	useMailUrlSync();
 
-	const { stalled } = useMailboxLiveUpdates(mailboxId, {
+	const { stalled, sendsUnconfirmed, sendsFailed, checkNow } = useMailboxLiveUpdates(mailboxId, {
 		mailboxLabel: mailboxId,
 	});
 
@@ -125,7 +126,7 @@ export default function MailRoute() {
 	// mailbox, but every link the app renders is encoded, so nothing matched it:
 	// no folder was highlighted and the phone toolbar lost its title.
 	const canonical = canonicalMailPath(pathname, mailboxId);
-	if (canonical) return <Navigate to={`${canonical}${search}`} replace />;
+	if (canonical) return <Navigate to={`${canonical}${search}${hash}`} replace />;
 
 	// The current folder (or view) for the phone toolbar's folder button.
 	const here = currentViewName(pathname, mailboxId, folders);
@@ -146,6 +147,8 @@ export default function MailRoute() {
 			  window is the right width and there is no editorial reason to cap it.
 			*/}
 			<div className="flex min-h-0 w-full flex-1 flex-col">
+				{/* Sends that need a person: refused after their composer had closed, or with no clear answer. */}
+				<SendNotices mailboxId={mailboxId} failed={sendsFailed} unconfirmed={sendsUnconfirmed} onDismissed={checkNow} />
 				{/*
 				  What is left of the workspace toolbar: one button, on the widths that
 				  need it.

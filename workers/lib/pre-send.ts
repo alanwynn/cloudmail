@@ -87,6 +87,7 @@ import {
 	validateOutgoingMessage,
 	type SendableMessage,
 } from "../../shared/send-validation";
+import { isPermanentSendError, sendErrorCode } from "../../shared/send-errors";
 import { UnsendableHeaderError } from "../../shared/email-headers";
 import { validateForSender } from "./mail-transport";
 import type { SuppressionRecord, SuppressionStoreApi } from "../auth/types";
@@ -127,6 +128,12 @@ export interface SendActor {
 	released?: boolean;
 	/** The agent session read mail the injection detector flagged; the approval rule holds the send. */
 	injectionSuspected?: boolean;
+	/**
+	 * The origin the caller reached this deployment on. A held send's
+	 * `approval_url` falls back to it while the deployment's own origin is not
+	 * known, so the link is absolute on a fresh deployment too.
+	 */
+	origin?: string | null;
 }
 
 /** The replayable request a rule stores to hold a send for approval. */
@@ -492,6 +499,15 @@ function safeSuppressionStore(env: Env): Pick<SuppressionStoreApi, "findSuppress
 	return (env as { AUTH_STORE?: unknown }).AUTH_STORE ? suppressionStore(env) : null;
 }
 
+/** The origin of a request URL, or null when it does not parse. */
+export function requestOrigin(url: string): string | null {
+	try {
+		return new URL(url).origin;
+	} catch {
+		return null;
+	}
+}
+
 /**
  * The actor for an HTTP request: its principal, how it authenticated, and
  * `via`. Structural over the Hono context so this module needs no Hono import.
@@ -503,11 +519,13 @@ export function requestActor(
 			authMethod?: string;
 			authToken?: { id?: string; name?: string } | null;
 		};
+		req?: { url: string };
 	},
 	via: SendActor["via"] = "rest",
 ): SendActor {
 	const method = c.var.authMethod ?? "session";
 	return {
+		origin: c.req ? requestOrigin(c.req.url) : null,
 		principal: c.var.principal ?? null,
 		credential: {
 			method,
@@ -537,6 +555,22 @@ export class PreSendRefusedError extends Error {
 								? "E_HELD_FOR_APPROVAL"
 								: "E_SEND_POLICY";
 	}
+}
+
+/** Statuses of a refusal that time alone can lift: a licence, a pause, a limit, a conflict. */
+const REFUSAL_MAY_PASS = new Set([402, 408, 409, 423, 425, 429]);
+
+/**
+ * Whether a thrown send was refused in a way that trying the same message
+ * again cannot change: by the provider's code, or, for a refusal of our own
+ * gate, by its status (a rule that said no, every recipient suppressed).
+ */
+export function isPermanentRefusal(error: unknown): boolean {
+	if (error instanceof PreSendRefusedError) {
+		const { status } = error.refusal;
+		return status >= 400 && status < 500 && !REFUSAL_MAY_PASS.has(status);
+	}
+	return isPermanentSendError(sendErrorCode(error));
 }
 
 /** `preSend`, throwing {@link PreSendRefusedError} on refusal. */
