@@ -28,6 +28,8 @@ a change to what a licence covers.
 
 ## Unreleased
 
+## 1.37.0 - 2026-12-28
+
 ### Added
 
 - **Give each site its own icon and colour.** The ⋯ menu on a domain's section of
