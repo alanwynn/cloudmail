@@ -3,6 +3,7 @@ import { twMerge } from "tailwind-merge";
 import type { Attachment, MailboxSettings } from "~/types";
 import { MAX_ATTACHMENT_TOTAL_RAW_BYTES } from "../../shared/limits";
 import { splitQuotedBody } from "../../shared/quoted-text";
+import { heldImagePath } from "../../shared/held-attachment";
 import { buildReplyQuote } from "../../shared/compose-quote";
 import { htmlToTextLines } from "../../shared/html-text";
 import { formatListDate as formatSharedListDate } from "../../shared/dates";
@@ -46,6 +47,22 @@ export function getAttachmentUrl(
   if (DEMO && demoHooks.attachmentUrl) return demoHooks.attachmentUrl(mailboxId, emailId, attachmentId);
   const base = `/api/v1/mailboxes/${encodeURIComponent(mailboxId)}/emails/${encodeURIComponent(emailId)}/attachments/${encodeURIComponent(attachmentId)}`;
   return options.inline ? `${base}?disposition=inline` : base;
+}
+
+/**
+ * A held (not yet sent) message's attachment, by its position in the approval:
+ * message `messageIndex`, attachment `attachmentIndex`.
+ */
+export function getHeldAttachmentUrl(
+  mailboxId: string,
+  approvalId: string,
+  messageIndex: number,
+  attachmentIndex: number,
+  sig?: string,
+): string | null {
+  if (DEMO && demoHooks.heldAttachmentUrl) return demoHooks.heldAttachmentUrl(mailboxId, approvalId, messageIndex, attachmentIndex);
+  // The API download URL needs a session cookie that the message frame cannot send.
+  return sig ? heldImagePath({ mailbox: mailboxId, approvalId, messageIndex, attachmentIndex }, sig) : null;
 }
 
 /**
@@ -118,7 +135,7 @@ export function getFileTypeLabel(mimeType: string): string {
  * Encoded in chunks because `String.fromCharCode(...bytes)` on a multi-megabyte
  * attachment exceeds the argument limit and throws.
  */
-export async function fileToBase64(file: File): Promise<string> {
+export async function fileToBase64(file: Blob): Promise<string> {
   const bytes = new Uint8Array(await file.arrayBuffer());
   const CHUNK = 0x8000;
   let binary = "";

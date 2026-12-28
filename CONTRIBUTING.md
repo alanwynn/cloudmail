@@ -26,7 +26,7 @@ doesn't count for the licence.
 
 ## Run it on your computer
 
-You need Node 22.5 or newer, on macOS or Linux (on Windows, use WSL). You don't
+You need Node 22.19 or newer, on macOS or Linux (on Windows, use WSL). You don't
 need a Cloudflare account or a licence key: a development build skips the
 licence check.
 
@@ -116,14 +116,17 @@ We don't merge changes that remove or weaken the licence check, because the
 All development happens in this repository: maintainers open pull requests
 here too, and `main` only takes squash-merged pull requests whose checks pass.
 
-A release is a pull request that bumps `version` in `package.json` (and the two
-matching lines in `package-lock.json`) and adds `## X.Y.Z - YYYY-MM-DD` to
-[CHANGELOG.md](CHANGELOG.md). When it merges, `release.yml` tags the commit
-`vX.Y.Z` and publishes the GitHub Release with the changelog notes, and the CLI
-builds are attached to it. Deployments' **cloudmail update** workflows pick the
-release up from the tag. Never move or delete a published tag. Patch: fixes
-only. Minor: new features, nothing a deployment must do. Major: something a
-deployment must do.
+Pull requests don't change the version. Add your changelog lines under
+`## Unreleased` at the top of [CHANGELOG.md](CHANGELOG.md); a test checks it.
+
+A release is a separate pull request from a branch named `release/X.Y.Z` that
+bumps `version` in `package.json` (and the two matching lines in
+`package-lock.json`) and turns `## Unreleased` into `## X.Y.Z - YYYY-MM-DD`.
+Maintainers run it on their own deployment before it merges. When it merges,
+`release.yml` tags the commit `vX.Y.Z` and publishes the GitHub Release with
+the changelog notes, and the CLI builds are attached to it. Deployments'
+**cloudmail update** workflows pick the release up from the tag. Never move or
+delete a published tag. The steps are in [docs/releasing.md](docs/releasing.md).
 
 ## Licence of your contribution
 

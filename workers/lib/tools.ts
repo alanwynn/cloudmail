@@ -40,7 +40,7 @@ import {
 } from "./ai";
 import { aiFor } from "./ai-router";
 import { describeSendError } from "../../shared/send-errors";
-import { bareMessageId } from "../../shared/message-ids";
+import { mayHaveBeenSent } from "./provider-send";
 import { redactSecrets } from "../../shared/redact-secrets";
 import { replyRecipients } from "../../shared/headers";
 import { TERMINAL_FOLDERS } from "../durableObject/trash";
@@ -60,6 +60,7 @@ function verificationRefusalMessage(result: DraftVerification): string {
 	return "Draft verification failed — the body was entirely assistant commentary, so nothing was sent.";
 }
 import { sendEmail } from "../email-sender";
+import { sendWithCopy } from "./send-with-copy";
 import {
 	preSend,
 	refusalBody,
@@ -74,6 +75,7 @@ import type { ComposedDraft } from "./held-send";
 import { neutraliseAgentHtml } from "../../shared/agent-output";
 import { UNSUBSCRIBE_PLACEHOLDER } from "../../shared/list-unsubscribe";
 import { trackOutgoingHtml, trackingBaseUrl, type TrackingStub } from "./tracking-send";
+import { approvalBase, approvalPath, approvalUrl } from "./approval-link";
 import { trackingOptOutStore } from "./tracking-opt-outs";
 import { engagementSummary, type EngagementFields } from "../../shared/engagement";
 import { canMoveInto, Folders } from "../../shared/folders";
@@ -82,7 +84,7 @@ import type { FollowupView } from "../../shared/followups";
 import { resolveExplicitFollowup } from "./followups";
 import { TRIAGE_PRESET_KEYS, verdictLabel, type TriagePresetKey } from "../../shared/ai-triage";
 import { readMailboxSettings, runBackfillStep, type TriageStub } from "./triage";
-import { attachmentKey, storeAttachments } from "./attachments";
+import { attachmentKey } from "./attachments";
 import { isBlockedAttachment } from "../../shared/attachment-types";
 import { htmlToTextLines } from "../../shared/html-text";
 import {
@@ -105,6 +107,9 @@ import {
 	type EmailTemplate,
 } from "./templates";
 import type { RuleInput } from "../durableObject/rules";
+import { validateAction, validateCondition, validateTriggerActions } from "../../shared/rules";
+import { adapterListed, adapterNotListedProblem, connectionActionKindProblem } from "../../shared/adapters";
+import { webhookStub } from "./webhooks";
 import { productTemplateVariables } from "./products";
 import type { MailboxCapability } from "./capabilities";
 import type { ApprovalRecord } from "../durableObject/approvals";
@@ -692,6 +697,16 @@ async function agentGate(
 
 // ── send_reply ─────────────────────────────────────────────────────
 
+/**
+ * What a model reads when a send threw. "Failed ... try again" would make it
+ * send a second copy of a message that may be out already.
+ */
+function sendFailure(what: string, error: unknown): string {
+	return mayHaveBeenSent(error)
+		? "We don't know if this message was sent. Don't send it again without asking the person."
+		: `Failed to ${what}: ${describeSendError(error)}`;
+}
+
 export async function toolSendReply(
 	env: Env,
 	mailboxId: string,
@@ -791,104 +806,50 @@ export async function toolSendReply(
 	});
 	if ("error" in gate) return "pending" in gate ? (gate.pending as PendingApproval) : gate;
 
-	/**
-	 * The id the provider assigns, which is the only one the outside world sees.
-	 *
-	 * This path sends BEFORE it stores, so there is no write-back to arrange: the
-	 * real id is simply used for the row. Storing the locally-minted
-	 * `outgoingMessageId` instead would record an id that never existed anywhere
-	 * but our database, and an inbound reply citing the provider's id would then
-	 * miss `findThreadByMessageIds` and split the conversation.
-	 */
-	let providerMessageId: string;
-	let ownId: string | undefined;
 	try {
-		// Threading only — `Message-ID` and `Sender` are refused by Email Service
-		// and one rejected header fails the entire message.
-		const outgoingHtml = await trackAgentSend(env, stub, mailboxId, messageId, fullBodyHtml, {
-			to: params.to,
-		}, undefined, params.track);
-		({ messageId: providerMessageId, providerMessageId: ownId } = await sendEmail(env, {
-			sendTag: messageId,
-			to: params.to,
-			from: mailboxId,
-			subject: params.subject,
-			html: outgoingHtml ?? fullBodyHtml,
-			...(fullText ? { text: fullText } : {}),
-			headers: buildOutgoingHeaders({
-				inReplyTo: originalMsgId,
-				references,
-			}),
-		}, gate.clearance));
+		await sendWithCopy(
+			env,
+			stub,
+			{
+				row: {
+					id: messageId,
+					subject: params.subject,
+					sender: mailboxId.toLowerCase(),
+					recipient: params.to.toLowerCase(),
+					date: new Date().toISOString(),
+					body: fullBodyHtml,
+					in_reply_to: originalMsgId,
+					email_references:
+						references.length > 0 ? JSON.stringify(references) : null,
+					thread_id: threadId,
+				},
+			},
+			async () => {
+				const outgoingHtml = await trackAgentSend(env, stub, mailboxId, messageId, fullBodyHtml, {
+					to: params.to,
+				}, undefined, params.track);
+				return sendEmail(env, {
+					sendTag: messageId,
+					to: params.to,
+					from: mailboxId,
+					subject: params.subject,
+					html: outgoingHtml ?? fullBodyHtml,
+					...(fullText ? { text: fullText } : {}),
+					// Threading only — `Message-ID` and `Sender` are refused by Email
+					// Service and one rejected header fails the entire message.
+					headers: buildOutgoingHeaders({
+						inReplyTo: originalMsgId,
+						references,
+					}),
+				}, gate.clearance);
+			},
+		);
 	} catch (e) {
 		console.error("Email send failed:", (e as Error).message);
-		return { error: `Failed to send reply: ${describeSendError(e)}` };
+		return { error: sendFailure("send reply", e) };
 	}
-
-	await stub.createEmail(
-		Folders.SENT,
-		{
-			id: messageId,
-			subject: params.subject,
-			sender: mailboxId.toLowerCase(),
-			recipient: params.to.toLowerCase(),
-			date: new Date().toISOString(),
-			body: fullBodyHtml,
-			in_reply_to: originalMsgId,
-			email_references:
-				references.length > 0 ? JSON.stringify(references) : null,
-			thread_id: threadId,
-			// The provider's id, not our locally-minted one: it is what an inbound
-			// reply will cite, so it is what `findThreadByMessageIds` must match.
-			message_id: bareMessageId(providerMessageId),
-			provider_message_id: ownId ?? null,
-			delivery_status: "sent",
-		},
-		[],
-	);
-
-	// See `appendSendEvent`: this path stores after sending, so the ledger entry
-	// has to be appended explicitly or agent replies never appear in the timeline.
-	await appendSendEvent(stub, messageId, providerMessageId);
 
 	return { status: "sent", messageId, message: `Reply sent to ${params.to}` };
-}
-
-/**
- * Record a `sent` ledger event for a send-then-store path.
- *
- * The HTTP send route hands its outcome to `recordDelivery`, which writes both
- * the coarse status cache and the ledger. The agent tool paths cannot: they call
- * the provider BEFORE the row exists, so there is nothing to write back to at
- * the moment the provider answers. Reaching the call site means the send
- * succeeded and the row is now stored, so the event is appended directly.
- *
- * Deliberately only the success case. A failure in these paths returns an error
- * to the agent and never creates a Sent row, so there is no message for a
- * `failed` event to belong to.
- *
- * Never throws: the message is already sent, and losing its ledger entry must
- * not turn a delivered email into a tool error.
- */
-async function appendSendEvent(
-	stub: DurableObjectStub<MailboxDO>,
-	emailId: string,
-	providerMessageId: string,
-): Promise<void> {
-	try {
-		await stub.appendDeliveryEvent({
-			emailId,
-			type: "sent",
-			source: "send",
-			providerMessageId,
-		});
-	} catch (e) {
-		console.error(
-			"Could not record send event for",
-			emailId,
-			(e as Error)?.message,
-		);
-	}
 }
 
 /**
@@ -1016,60 +977,49 @@ export async function toolSendEmail(
 	});
 	if ("error" in gate) return "pending" in gate ? (gate.pending as PendingApproval) : gate;
 
-	// Same reasoning as the reply path above: this sends before it stores, so the
-	// provider's id goes straight onto the row rather than the one we minted.
-	let providerMessageId: string;
-	let ownId: string | undefined;
 	try {
-		const outgoingHtml = await trackAgentSend(env, stub, mailboxId, messageId, sanitizedBody, {
-			to: params.to,
-		}, undefined, params.track);
-		({ messageId: providerMessageId, providerMessageId: ownId } = await sendEmail(env, {
-			sendTag: messageId,
-			to: params.to,
-			from: mailboxId,
-			subject: params.subject,
-			html: outgoingHtml ?? sanitizedBody,
-			...(text ? { text } : {}),
-			// A new message has no ancestor, so there are no threading headers. A
-			// bulk (template) send carries the unsubscribe pair and List-Id.
-			// `Message-ID` used to go out here; Email Service generates its own and
-			// rejects ours, which failed the whole send.
-			...(params.bulk && Object.keys(params.bulk.headers).length > 0
-				? { headers: params.bulk.headers }
-				: {}),
-		}, gate.clearance));
+		await sendWithCopy(
+			env,
+			stub,
+			{
+				row: {
+					id: messageId,
+					subject: params.subject,
+					sender: mailboxId.toLowerCase(),
+					recipient: params.to.toLowerCase(),
+					date: new Date().toISOString(),
+					body: sanitizedBody,
+					in_reply_to: null,
+					email_references: null,
+					thread_id: messageId,
+				},
+				ask: !params.bulk,
+			},
+			async () => {
+				const outgoingHtml = await trackAgentSend(env, stub, mailboxId, messageId, sanitizedBody, {
+					to: params.to,
+				}, undefined, params.track);
+				return sendEmail(env, {
+					sendTag: messageId,
+					to: params.to,
+					from: mailboxId,
+					subject: params.subject,
+					html: outgoingHtml ?? sanitizedBody,
+					...(text ? { text } : {}),
+					// A new message has no ancestor, so there are no threading headers. A
+					// bulk (template) send carries the unsubscribe pair and List-Id.
+					// `Message-ID` used to go out here; Email Service generates its own and
+					// rejects ours, which failed the whole send.
+					...(params.bulk && Object.keys(params.bulk.headers).length > 0
+						? { headers: params.bulk.headers }
+						: {}),
+				}, gate.clearance);
+			},
+		);
 	} catch (e) {
 		console.error("Email send failed:", (e as Error).message);
-		return { error: `Failed to send email: ${describeSendError(e)}` };
+		return { error: sendFailure("send email", e) };
 	}
-
-	await stub.createEmail(
-		Folders.SENT,
-		{
-			id: messageId,
-			subject: params.subject,
-			sender: mailboxId.toLowerCase(),
-			recipient: params.to.toLowerCase(),
-			date: new Date().toISOString(),
-			body: sanitizedBody,
-			in_reply_to: null,
-			email_references: null,
-			thread_id: messageId,
-			// The provider's id — the only one a reply can cite back at us.
-			message_id: bareMessageId(providerMessageId),
-			provider_message_id: ownId ?? null,
-			delivery_status: "sent",
-		},
-		[],
-	);
-
-	// Record the outcome in the delivery ledger, as every other send path does.
-	// This path sends BEFORE it stores, so there is no `recordDelivery`
-	// write-back to piggyback on: reaching here means the provider accepted the
-	// message, and without an explicit append an agent-originated send would be
-	// absent from the timeline and from Sent analytics entirely.
-	await appendSendEvent(stub, messageId, providerMessageId);
 
 	return { status: "sent", messageId, message: `Email sent to ${params.to}` };
 }
@@ -1939,59 +1889,56 @@ export async function toolForwardEmail(
 	});
 	if ("error" in gate) return "pending" in gate ? (gate.pending as PendingApproval) : gate;
 
-	let providerMessageId: string;
-	let ownId: string | undefined;
 	try {
-		const outgoingHtml = await trackAgentSend(
+		await sendWithCopy(
 			env,
 			stub,
-			mailboxId,
-			messageId,
-			html,
-			{ to: params.to, cc: params.cc },
-			attachments,
-			params.track,
+			{
+				row: {
+					id: messageId,
+					subject,
+					sender: mailboxId.toLowerCase(),
+					recipient: (joinAddressList(params.to) ?? "").toLowerCase(),
+					cc: cc?.toLowerCase() ?? null,
+					date: new Date().toISOString(),
+					body: html,
+					in_reply_to: threading.inReplyTo,
+					email_references:
+						threading.references.length > 0 ? JSON.stringify(threading.references) : null,
+					thread_id: threading.threadId,
+				},
+				attachments,
+			},
+			async () => {
+				const outgoingHtml = await trackAgentSend(
+					env,
+					stub,
+					mailboxId,
+					messageId,
+					html,
+					{ to: params.to, cc: params.cc },
+					attachments,
+					params.track,
+				);
+				return sendEmail(env, {
+					sendTag: messageId,
+					to: params.to,
+					...(cc ? { cc: params.cc } : {}),
+					from: mailboxId,
+					subject,
+					html: outgoingHtml ?? html,
+					...(attachments.length ? { attachments } : {}),
+					headers: buildOutgoingHeaders({
+						inReplyTo: threading.inReplyTo,
+						references: threading.references,
+					}),
+				}, gate.clearance);
+			},
 		);
-		({ messageId: providerMessageId, providerMessageId: ownId } = await sendEmail(env, {
-			sendTag: messageId,
-			to: params.to,
-			...(cc ? { cc: params.cc } : {}),
-			from: mailboxId,
-			subject,
-			html: outgoingHtml ?? html,
-			...(attachments.length ? { attachments } : {}),
-			headers: buildOutgoingHeaders({
-				inReplyTo: threading.inReplyTo,
-				references: threading.references,
-			}),
-		}, gate.clearance));
 	} catch (e) {
 		console.error("Forward send failed:", (e as Error).message);
-		return { error: `Failed to forward email: ${describeSendError(e)}` };
+		return { error: sendFailure("forward email", e) };
 	}
-
-	const stored = await storeAttachments(env.BUCKET, messageId, attachments);
-	await stub.createEmail(
-		Folders.SENT,
-		{
-			id: messageId,
-			subject,
-			sender: mailboxId.toLowerCase(),
-			recipient: (joinAddressList(params.to) ?? "").toLowerCase(),
-			cc: cc?.toLowerCase() ?? null,
-			date: new Date().toISOString(),
-			body: html,
-			in_reply_to: threading.inReplyTo,
-			email_references:
-				threading.references.length > 0 ? JSON.stringify(threading.references) : null,
-			thread_id: threading.threadId,
-			message_id: bareMessageId(providerMessageId),
-			provider_message_id: ownId ?? null,
-			delivery_status: "sent",
-		},
-		stored,
-	);
-	await appendSendEvent(stub, messageId, providerMessageId);
 
 	return {
 		status: "sent",
@@ -2016,7 +1963,7 @@ export async function toolScheduleSend(
 		subject: string;
 		/**
 		 * The body: `bodyMarkdown` (rendered) or `bodyHtml`. A scheduled row
-		 * keeps only the HTML, so a scheduled message goes out without a text part.
+		 * keeps only the HTML; delivery makes the text part from it.
 		 */
 		bodyHtml?: string;
 		bodyMarkdown?: string;
@@ -2512,8 +2459,53 @@ export async function toolListRules(env: Env, mailboxId: string) {
 	return { rules: await stub.getRules() };
 }
 
-export async function toolCreateRule(env: Env, mailboxId: string, input: RuleInput) {
+/**
+ * A rule's forward and copy targets must be allowed now, as on the HTTP route
+ * (`ruleTargetProblem` in ../index.ts): a confirmed forward address of this
+ * mailbox, and another mailbox here the caller can read. Without a caller to
+ * check, copies are refused.
+ */
+export async function ruleTargetError(
+	env: Env,
+	mailboxId: string,
+	actions: readonly { type: string; value?: string }[],
+	canRead: ((mailbox: string) => boolean) | null,
+): Promise<string | null> {
+	const stub = getMailboxStub(env, mailboxId) as unknown as { isForwardVerified(a: string): Promise<boolean> };
+	for (const action of actions) {
+		const target = (action.value ?? "").trim().toLowerCase();
+		if (action.type === "forward" && !(await stub.isForwardVerified(target))) {
+			return `${target} is not a confirmed forward address of this mailbox. Add it with add_forward_address; it must confirm from its own inbox first.`;
+		}
+		if (action.type === "reply_with_template" && !(await env.BUCKET.head(`templates/${target}.json`))) {
+			return `There is no template "${target}". Create it first.`;
+		}
+		if (action.type === "notify" || action.type === "create_ticket") {
+			const connection = await webhookStub(env)?.getConnection(target).catch(() => null);
+			if (!connection || (connection.mailboxes !== null && !connection.mailboxes.includes(mailboxId))) {
+				return `${target} is not a connection that covers this mailbox. See list_connections.`;
+			}
+			const kindProblem = connectionActionKindProblem(action.type, connection.adapter);
+			if (kindProblem) return kindProblem;
+			if (!adapterListed(connection.adapter, env)) return adapterNotListedProblem(connection.adapter);
+		}
+		if (action.type === "copy_to_mailbox") {
+			const exists = target !== mailboxId && (await env.BUCKET.head(`mailboxes/${target}.json`)) !== null;
+			if (!exists || !canRead || !canRead(target)) return `${target} is not another mailbox here that you can read.`;
+		}
+	}
+	return null;
+}
+
+export async function toolCreateRule(
+	env: Env,
+	mailboxId: string,
+	input: RuleInput,
+	canRead: ((mailbox: string) => boolean) | null = null,
+) {
 	const stub = getMailboxStub(env, mailboxId);
+	const targetError = await ruleTargetError(env, mailboxId, input.actions, canRead);
+	if (targetError) return { error: targetError };
 	try {
 		return { status: "created", rule: await stub.createRule(input) };
 	} catch (e) {
@@ -2523,6 +2515,58 @@ export async function toolCreateRule(env: Env, mailboxId: string, input: RuleInp
 		}
 		throw e;
 	}
+}
+
+export async function toolPreviewRule(
+	env: Env,
+	mailboxId: string,
+	input: Pick<RuleInput, "conditions" | "actions" | "match_type" | "trigger" | "unless"> & { limit?: number },
+	canRead: ((mailbox: string) => boolean) | null = null,
+): Promise<object> {
+	for (const condition of [...input.conditions, ...(input.unless ?? [])]) {
+		const problem = validateCondition(condition);
+		if (problem) return { error: problem };
+	}
+	for (const action of input.actions ?? []) {
+		const problem = validateAction(action);
+		if (problem) return { error: problem };
+	}
+	const pairing = validateTriggerActions(input.trigger ?? "received", input.actions ?? []);
+	if (pairing) return { error: pairing };
+	const targetError = await ruleTargetError(env, mailboxId, input.actions ?? [], canRead);
+	if (targetError) return { error: targetError };
+	const stub = getMailboxStub(env, mailboxId) as unknown as { previewRule(rule: unknown, limit?: number): Promise<object> };
+	return stub.previewRule(
+		{
+			id: "preview",
+			name: "Preview",
+			enabled: true,
+			sort_order: 0,
+			match_type: input.match_type ?? "all",
+			conditions: input.conditions,
+			actions: input.actions ?? [],
+			stop_processing: false,
+			trigger: input.trigger ?? "received",
+			unless: input.unless ?? [],
+		},
+		input.limit,
+	);
+}
+
+export async function toolTestRule(env: Env, mailboxId: string, ruleId: string, emailId: string) {
+	const stub = getMailboxStub(env, mailboxId) as unknown as { testRule(r: string, e: string): Promise<object | null> };
+	return (await stub.testRule(ruleId, emailId)) ?? { error: "Rule or message not found" };
+}
+
+export async function toolListRuleRuns(env: Env, mailboxId: string, ruleId: string, limit?: number) {
+	const stub = getMailboxStub(env, mailboxId) as unknown as { listRuleRuns(r: string, l?: number): Promise<unknown> };
+	const runs = await stub.listRuleRuns(ruleId, limit);
+	return runs ? { runs } : { error: "Rule not found" };
+}
+
+export async function toolListForwardAddresses(env: Env, mailboxId: string) {
+	const stub = getMailboxStub(env, mailboxId) as unknown as { listForwardAddresses(): Promise<unknown> };
+	return { forward_addresses: await stub.listForwardAddresses() };
 }
 
 // ── Signatures ─────────────────────────────────────────────────────
@@ -2636,7 +2680,7 @@ export async function toolMailboxSummary(
  */
 export function pendingSendView(
 	a: ApprovalRecord,
-	options: { yours: boolean; includeBody?: boolean; maxChars?: number; now?: number },
+	options: { yours: boolean; includeBody?: boolean; maxChars?: number; now?: number; approvalUrl?: string },
 ): Record<string, unknown> {
 	const now = options.now ?? Date.now();
 	const payload = a.payload as { batch?: HeldBatch; enrollment?: HeldEnrollment };
@@ -2657,6 +2701,8 @@ export function pendingSendView(
 		created_at: new Date(a.createdAt).toISOString(),
 		decided_at: a.decidedAt ? new Date(a.decidedAt).toISOString() : null,
 		expires_at: new Date(a.expiresAt).toISOString(),
+		// The link that opens it in its conversation, for the user to decide.
+		...(options.approvalUrl ? { approval_url: options.approvalUrl } : {}),
 	};
 	// A rejection stores the reviewer's note in `error`; a failure, the provider's reason.
 	if (a.status === "rejected") {
@@ -2712,6 +2758,8 @@ export async function toolListPendingSends(
 		isYours: (a: ApprovalRecord) => boolean;
 		limit: number;
 		page: number;
+		/** The session's origin, the fallback for each `approval_url`; see `approvalUrl`. */
+		origin?: string | null;
 	},
 ) {
 	const stub = getMailboxStub(env, mailboxId) as unknown as ApprovalStub;
@@ -2719,8 +2767,10 @@ export async function toolListPendingSends(
 	const views = rows.map((a) => ({ a, yours: params.isYours(a) })).filter((r) => !params.onlyYours || r.yours);
 	const start = (params.page - 1) * params.limit;
 	const slice = views.slice(start, start + params.limit);
+	// One origin lookup per page, not one per row.
+	const base = slice.length > 0 ? await approvalBase(env, params.origin) : "";
 	return {
-		pending_sends: slice.map(({ a, yours }) => pendingSendView(a, { yours })),
+		pending_sends: slice.map(({ a, yours }) => pendingSendView(a, { yours, approvalUrl: `${base}${approvalPath(mailboxId, a.id)}` })),
 		page: params.page,
 		next_page: start + params.limit < views.length ? params.page + 1 : null,
 		...(rows.length >= PENDING_SEND_SCAN ? { note: `Only the newest ${PENDING_SEND_SCAN} held sends are searched.` } : {}),
@@ -2731,12 +2781,17 @@ export async function toolGetPendingSend(
 	env: Env,
 	mailboxId: string,
 	approvalId: string,
-	params: { isYours: (a: ApprovalRecord) => boolean; maxChars?: number },
+	params: { isYours: (a: ApprovalRecord) => boolean; maxChars?: number; origin?: string | null },
 ) {
 	const stub = getMailboxStub(env, mailboxId) as unknown as ApprovalStub;
 	const row = await stub.getSendApproval(approvalId);
 	if (!row) return { error: `No held send "${approvalId}" in ${mailboxId}. Use list_pending_sends.` };
-	return pendingSendView(row, { yours: params.isYours(row), includeBody: true, maxChars: params.maxChars });
+	return pendingSendView(row, {
+		yours: params.isYours(row),
+		includeBody: true,
+		maxChars: params.maxChars,
+		approvalUrl: await approvalUrl(env, mailboxId, row.id, params.origin),
+	});
 }
 
 // ── Sequences ──────────────────────────────────────────────────────

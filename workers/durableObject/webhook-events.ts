@@ -16,6 +16,7 @@
 
 import {
 	INBOUND_EVENT_ID_RE,
+	inboundEventType,
 	buildEmailSummary,
 	buildWebhookPayload,
 	isInboundVia,
@@ -27,7 +28,7 @@ import {
 } from "../../shared/webhooks";
 import type { EnqueueInput } from "../lib/webhooks-store";
 
-const CURSOR_KEY = "webhooks:ledger-cursor";
+export const CURSOR_KEY = "webhooks:ledger-cursor";
 /** The realtime stream reads the same ledger from its own cursor. */
 export const STREAM_CURSOR_KEY = "events:ledger-cursor";
 const FLUSH_BATCH = 100;
@@ -231,10 +232,15 @@ export function streamEventId(eventId: string, mailbox: string): string {
 export async function flushOutbox(
 	ctx: DurableObjectState,
 	sinks: { hooks: WebhookSink | null; stream: StreamSink | null },
-	options: { readyBefore: number; emailIds?: string[] },
+	options: { readyBefore: number; emailIds?: string[]; notBefore?: number; streamNotBefore?: number },
 ): Promise<number> {
 	let handed = 0;
 	const forced = JSON.stringify(options.emailIds ?? []);
+	// Rows recorded while nothing listened, from before a consumer started
+	// (see ../../shared/automation-gate.ts): they are not news to it.
+	if (options.notBefore && options.notBefore > 0) {
+		ctx.storage.sql.exec(`DELETE FROM webhook_outbox WHERE created_at < ?1`, options.notBefore);
+	}
 	for (;;) {
 		// Rows past the grace period, and the ones the handler asked for now.
 		const rows = ctx.storage.sql
@@ -251,6 +257,10 @@ export async function flushOutbox(
 		if (rows.length === 0) return handed;
 
 		const events: EnqueueInput[] = [];
+		// Rows the stream may have: a stream that started after a row was
+		// recorded (while a webhook already listened) does not get it.
+		const streamEvents: EnqueueInput[] = [];
+		const streamFloor = options.streamNotBefore ?? 0;
 		for (const row of rows) {
 			const summary = emailSummaryFor(ctx, row.email_id);
 			if (!summary) continue;
@@ -258,29 +268,32 @@ export async function flushOutbox(
 			const deliveredTo = String(row.delivered_to).toLowerCase();
 			const via = isInboundVia(row.via) ? row.via : "direct";
 			const createdAt = Number(row.created_at);
+			const type = inboundEventType(row.event_id);
 			const payload = buildWebhookPayload({
 				id: row.event_id,
-				type: "message.received",
+				type,
 				createdAt: new Date(Number.isFinite(createdAt) ? createdAt : Date.now()).toISOString(),
 				mailbox,
 				deliveredTo,
 				via,
 				data: summary,
 			});
-			events.push({
+			const event: EnqueueInput = {
 				eventId: row.event_id,
-				type: "message.received",
+				type,
 				mailbox,
 				deliveredTo,
 				payload: JSON.stringify(payload),
 				now: Date.now(),
-			});
+			};
+			events.push(event);
+			if (!(streamFloor > 0 && createdAt < streamFloor)) streamEvents.push(event);
 		}
 
 		if (events.length > 0) {
-			if (sinks.stream) {
+			if (sinks.stream && streamEvents.length > 0) {
 				try {
-					await sinks.stream.publish(events.map((e) => ({ ...e, eventId: streamEventId(e.eventId, e.mailbox) })));
+					await sinks.stream.publish(streamEvents.map((e) => ({ ...e, eventId: streamEventId(e.eventId, e.mailbox) })));
 				} catch (e) {
 					console.error("event stream publish failed:", (e as Error).message);
 				}
@@ -316,18 +329,53 @@ export function clearOutbox(ctx: DurableObjectState): void {
  */
 export const OUTBOX_MAX_AGE_MS = 3 * 24 * 60 * 60 * 1000;
 
-/** Delete rows past {@link OUTBOX_MAX_AGE_MS}. Returns how many went. */
-export function expireOutbox(ctx: DurableObjectState, now: number): number {
+/** Delete rows past {@link OUTBOX_MAX_AGE_MS}. Returns how many went that were recorded from `since` on. */
+export function expireOutbox(ctx: DurableObjectState, now: number, since = 0): number {
 	const rows = ctx.storage.sql
-		.exec(`DELETE FROM webhook_outbox WHERE created_at < ?1 RETURNING id`, now - OUTBOX_MAX_AGE_MS)
-		.toArray();
-	return rows.length;
+		.exec(`DELETE FROM webhook_outbox WHERE created_at < ?1 RETURNING created_at`, now - OUTBOX_MAX_AGE_MS)
+		.toArray() as { created_at: number }[];
+	return rows.filter((row) => Number(row.created_at) >= since).length;
+}
+
+/** A row that something listens for is normally gone within seconds; after this long, say so. */
+export const OUTBOX_LATE_MS = 60 * 60_000;
+
+/** Rows recorded from `since` on that have waited longer than {@link OUTBOX_LATE_MS}, and the oldest one's time. */
+export function lateOutbox(ctx: DurableObjectState, now: number, since: number): { count: number; oldest: number } | null {
+	const row = ctx.storage.sql
+		.exec(`SELECT COUNT(*) AS n, MIN(created_at) AS at FROM webhook_outbox WHERE created_at >= ?1 AND created_at < ?2`, since, now - OUTBOX_LATE_MS)
+		.toArray()[0] as { n: number; at: number | null } | undefined;
+	return row?.at == null ? null : { count: Number(row.n), oldest: Number(row.at) };
 }
 
 /** How long to wait before retrying after `failures` failed flushes in a row (1-based). */
 export function outboxRetryDelayMs(failures: number): number {
 	const i = Math.min(Math.max(Math.floor(failures), 1), OUTBOX_RETRY_MS.length) - 1;
 	return OUTBOX_RETRY_MS[i];
+}
+
+/**
+ * Move a ledger cursor past every row older than `since` (less nothing: the
+ * caller passes the consumer's start minus the grace). For a sink that was off
+ * and has just come on: the rows written while it was off are history, not
+ * news. Runs the scan once per `since` value. A cursor already past the floor
+ * is left alone.
+ */
+export async function raiseLedgerCursorFloor(ctx: DurableObjectState, cursorKey: string, since: number): Promise<void> {
+	if (!(since > 0)) return;
+	const doneKey = `${cursorKey}:floor`;
+	if ((await ctx.storage.get<number>(doneKey)) === since) return;
+	const row = ctx.storage.sql
+		.exec(
+			`SELECT COALESCE(MAX(id), 0) AS id FROM delivery_events WHERE created_at < datetime(?1, 'unixepoch')`,
+			Math.floor(since / 1000),
+		)
+		.toArray()[0] as { id: number } | undefined;
+	const floor = Number(row?.id ?? 0);
+	const current = await ctx.storage.get<number>(cursorKey);
+	// No cursor yet: the first flush starts from now on its own (`readCursor`).
+	if (typeof current === "number" && current < floor) await ctx.storage.put(cursorKey, floor);
+	await ctx.storage.put(doneKey, since);
 }
 
 /**
@@ -362,7 +410,7 @@ export async function flushLedgerToWebhooks(
 		const wantedByAddress = new Map<string, Set<WebhookEventType>>();
 
 		for (const row of rows) {
-			const type = webhookTypeForLedgerEvent(row.event_type);
+			const type = webhookTypeForLedgerEvent(row.event_type, row.error_cause);
 			if (!type) continue;
 			if (!summaries.has(row.email_id)) summaries.set(row.email_id, emailSummaryFor(ctx, row.email_id));
 			const summary = summaries.get(row.email_id);
