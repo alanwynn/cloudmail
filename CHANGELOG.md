@@ -28,6 +28,14 @@ a change to what a licence covers.
 
 ## Unreleased
 
+## 1.37.1 - 2026-12-28
+
+### Fixed
+
+- **A domain's picture shows for everyone with a mailbox on it, not only admins.**
+  The heading still drew a letter for anyone who wasn't an administrator. Saving a
+  domain's icon, colour, picture or favicon now also shows without a reload.
+
 ## 1.37.0 - 2026-12-28
 
 ### Added
