@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { DatabaseSync } from "node:sqlite";
-import { conversationLayout, conversationMode, MODE_LABELS } from "../app/lib/approval-thread";
+import { conversationLayout, heldAsEmail, listedHeldFiles, searchWithoutApproval } from "../app/lib/approval-thread";
 import { resolveHeldConversation } from "../workers/durableObject/references";
-import { present, withConversations } from "../workers/routes/approvals";
+import { heldAttachmentAt, present, withConversations } from "../workers/routes/approvals";
+import { prepareEmailHtml } from "../app/lib/email-html";
 import type { ApprovalRecord } from "../workers/durableObject/approvals";
 import type { Email } from "../app/types";
 
@@ -45,6 +46,147 @@ describe("conversationLayout", () => {
 
 	it("handles an empty thread", () => {
 		expect(conversationLayout([], "x")).toEqual({ messages: [], targetId: null, hiddenCount: 0 });
+	});
+});
+
+describe("heldAsEmail", () => {
+	const approval = {
+		id: "apr_1",
+		status: "pending" as const,
+		created_at: "2026-12-01T09:00:00.000Z",
+		revised_at: null,
+		thread_id: "t1",
+		in_reply_to: "orig@x",
+	};
+	const held = {
+		to: ["a@example.com", "b@example.com"],
+		cc: ["c@example.com"],
+		bcc: [],
+		from: { email: "sales@example.com", name: "Example Sales" },
+		subject: "Re: Invoice",
+		html: "<p>Hi</p>",
+		text: null,
+		attachments: [{ filename: "a.pdf", type: "application/pdf" }],
+		send_at: null,
+		bulk: false,
+	};
+
+	it("builds a draft-folder Email from the held message", () => {
+		const out = heldAsEmail(approval, held, 2, "sales@example.com");
+		expect(out.id).toBe("held:apr_1:2");
+		expect(out.folder_id).toBe("draft");
+		expect(out.sender).toBe("sales@example.com");
+		expect(out.sender_name).toBe("Example Sales");
+		expect(out.recipient).toBe("a@example.com, b@example.com");
+		expect(out.cc).toBe("c@example.com");
+		expect(out.bcc).toBeUndefined();
+		expect(out.subject).toBe("Re: Invoice");
+		expect(out.date).toBe(approval.created_at);
+		expect(out.body).toBe("<p>Hi</p>");
+		expect(out.thread_id).toBe("t1");
+		// A file is listed by name under the card, not passed on.
+		expect(out.attachments).toEqual([]);
+	});
+
+	it("resolves a cid: image through the approval's attachment route and keeps remote images blocked", () => {
+		const out = heldAsEmail(
+			approval,
+			{
+				...held,
+				html: '<p>Chart:</p><img src="cid:chart@x"><img src="https://images.example/a.png" width="300" height="200">',
+				attachments: [
+					{ filename: "a.pdf", type: "application/pdf", disposition: "attachment", content_id: null },
+					{ filename: "chart.png", type: "image/png", disposition: "inline", content_id: "<chart@x>", sig: "signed" },
+				],
+			},
+			1,
+			"sales@example.com",
+		);
+		expect(out.attachments).toHaveLength(1);
+		const url = "/held/sales%40example.com/apr_1/1/1?sig=signed";
+		expect(out.attachments![0]).toMatchObject({ content_id: "chart@x", disposition: "inline", url });
+		const prepared = prepareEmailHtml(out.body, { mailboxId: "sales@example.com", emailId: out.id, attachments: out.attachments, allowRemoteImages: false });
+		expect(prepared.html).toContain(`src="${url}"`);
+		expect(prepared.html).not.toContain("cid:chart@x");
+		// Withheld: the address is kept only as `data-blocked-src`, never as `src`.
+		expect(prepared.html).not.toMatch(/(?<!-)src="https:\/\/images\.example/);
+		expect(prepared.html).toContain('data-blocked-src="https://images.example/a.png"');
+		expect(prepared.blockedRemoteCount).toBe(1);
+	});
+
+	it("passes on only the inline images the body draws", () => {
+		const out = heldAsEmail(
+			approval,
+			{
+				...held,
+				html: '<img src="cid:chart@x">',
+				attachments: [
+					{ filename: "unused.png", type: "image/png", disposition: "inline", content_id: "unused@x" },
+					{ filename: "list.csv", type: "text/csv", disposition: "inline", content_id: "chart@x" },
+					{ filename: "chart.png", type: "image/png", disposition: "inline", content_id: "chart@x", sig: "signed" },
+				],
+			},
+			0,
+			"sales@example.com",
+		);
+		expect(out.attachments!.map((a) => a.filename)).toEqual(["chart.png"]);
+		expect(out.attachments![0]!.url).toContain("/apr_1/0/2?sig=");
+	});
+
+	const image = { filename: "chart.png", type: "image/png", disposition: "inline" as const, content_id: "<chart@x>", sig: "signed" };
+	it.each(["sent", "rejected", "sent_unconfirmed", "sending"] as const)("lists the image by name for a %s approval, even with stale metadata", (status) => {
+		const message = { ...held, html: '<img src="cid:chart@x">', attachments: [image] };
+		const email = heldAsEmail({ ...approval, status }, message, 0, "sales@example.com");
+		expect(email.attachments).toEqual([]);
+		expect(listedHeldFiles(message, email)).toEqual([image]);
+	});
+
+	it.each(["pending", "failed"] as const)("only hides the %s part that supplied an inline URL", (status) => {
+		const unsigned = { ...image, filename: "unsigned.png", sig: undefined };
+		const duplicate = { ...image, filename: "also-chart.png" };
+		const message = { ...held, html: "<IMG SRC = cid:chart@x>", attachments: [unsigned, image, duplicate] };
+		const email = heldAsEmail({ ...approval, status }, message, 0, "sales@example.com");
+		expect(email.attachments?.map((a) => a.filename)).toEqual([image.filename]);
+		expect(listedHeldFiles(message, email)).toEqual([unsigned, duplicate]);
+	});
+
+	it.each([
+		'<img SRC = "  CID:<CHART@X>  ">', "<IMG\nSRC = cid:chart@x>", "<img alt='value > 0' src = 'cid:chart@x'>",
+	])("resolves and removes from the file list only the image in %s", (html) => {
+		const message = { ...held, html, attachments: [image] };
+		const email = heldAsEmail(approval, message, 0, "sales@example.com");
+		const prepared = prepareEmailHtml(email.body, { mailboxId: "sales@example.com", emailId: email.id, attachments: email.attachments, allowRemoteImages: false });
+		expect(prepared.html).toContain('src="/held/sales%40example.com/apr_1/0/0?sig=signed"');
+		expect(listedHeldFiles(message, email)).toEqual([]);
+	});
+
+	it("lists the filename when its only CID image is removed from the displayed body", () => {
+		const message = { ...held, html: '<img data-tt-open src = cid:chart@x>', attachments: [image] };
+		const email = heldAsEmail(approval, message, 0, "sales@example.com");
+		const prepared = prepareEmailHtml(email.body, { mailboxId: "sales@example.com", emailId: email.id, attachments: email.attachments, allowRemoteImages: false });
+		expect(prepared.html).toBe("");
+		expect(listedHeldFiles(message, email)).toEqual([image]);
+	});
+
+	it("keeps parts listed when a CID occurs only in text, a comment, or an unrelated attribute", () => {
+		const message = { ...held, html: `cid:chart@x <!-- <img src=cid:chart@x> --><img alt=' src="cid:chart@x"' src="data:,">`, attachments: [image] };
+		const email = heldAsEmail(approval, message, 0, "sales@example.com");
+		expect(email.attachments).toEqual([]);
+		expect(listedHeldFiles(message, email)).toEqual([image]);
+	});
+
+	it("dates a revised message by its revision and takes a bare from address", () => {
+		const out = heldAsEmail({ ...approval, revised_at: "2026-12-02T10:00:00.000Z" }, { ...held, from: "x@example.com" }, 0, "sales@example.com");
+		expect(out.date).toBe("2026-12-02T10:00:00.000Z");
+		expect(out.sender).toBe("x@example.com");
+		expect(out.sender_name).toBeNull();
+	});
+
+	it("escapes a plain-text body and keeps its lines", () => {
+		const out = heldAsEmail(approval, { ...held, html: null, text: "Hi <Bob>,\n\nSee you & bye" }, 0, "sales@example.com");
+		expect(out.body).toContain("Hi &lt;Bob&gt;,\n\nSee you &amp; bye");
+		expect(out.body).toMatch(/^<pre /);
+		expect(heldAsEmail(approval, { ...held, html: null, text: null }, 0, "sales@example.com").body).toContain("(empty body)");
 	});
 });
 
@@ -94,20 +236,23 @@ describe("present: thread context", () => {
 	});
 });
 
-describe("conversationMode", () => {
-	it("calls only reply and forward kinds a reply or a forward", () => {
-		expect(conversationMode("send_reply")).toBe("reply");
-		expect(conversationMode("rest_reply")).toBe("reply");
-		expect(conversationMode("forward_email")).toBe("forward");
-		expect(conversationMode("rest_forward")).toBe("forward");
+describe("heldAttachmentAt", () => {
+	const part = { key: "held/apr_1/0/1", filename: "chart.png", type: "image/png", disposition: "inline" as const, contentId: "chart@x" };
+	const row = { payload: { type: "batch", batch: { messages: [{ attachments: [{ ...part, key: "held/apr_1/0/0" }, part] }] } } };
+
+	it("finds a stored part by position", () => {
+		expect(heldAttachmentAt(row, "0", "1")).toEqual(part);
 	});
 
-	it("claims neither for a scheduled or plain send that joins a thread", () => {
-		for (const kind of ["schedule_send", "rest_schedule", "send_email", "rest_send"]) {
-			expect(conversationMode(kind)).toBe("thread");
-		}
-		expect(MODE_LABELS.thread.conversation).not.toMatch(/repl|forward/i);
-		expect(MODE_LABELS.thread.held).not.toMatch(/repl|forward/i);
+	it("refuses positions that are not plain numbers, out of range, or keys outside the stash", () => {
+		expect(heldAttachmentAt(row, "0", "2")).toBeNull();
+		expect(heldAttachmentAt(row, "1", "0")).toBeNull();
+		expect(heldAttachmentAt(row, "0", "-1")).toBeNull();
+		expect(heldAttachmentAt(row, "0", "1e0")).toBeNull();
+		expect(heldAttachmentAt(row, "__proto__", "0")).toBeNull();
+		const outside = { payload: { batch: { messages: [{ attachments: [{ ...part, key: "attachments/e1/a1/x.png" }] }] } } };
+		expect(heldAttachmentAt(outside, "0", "0")).toBeNull();
+		expect(heldAttachmentAt({ payload: { type: "enrollment" } }, "0", "0")).toBeNull();
 	});
 });
 
@@ -222,5 +367,42 @@ describe("withConversations", () => {
 		const out = await withConversations(failing, [item("parent@example.com", "parent@example.com"), item(null, "other@example.com"), item(null, null)]);
 		expect(out.map((a) => a.thread_id)).toEqual([null, null, null]);
 		expect(out.map((a) => a.in_reply_to)).toEqual(["parent@example.com", "other@example.com", null]);
+	});
+});
+
+describe("held message body in the card", () => {
+	// Imported lazily: MessageCard pulls in browser-only modules at the top.
+	const load = () => import("../app/components/mail/MessageCard");
+
+	it("keeps a signature block and an attribution line when the whole body is asked for", async () => {
+		const { splitCardBody } = await load();
+		const body =
+			'<p>Confirmed.</p><p>On Mon, Dec 1, 2026 at 9:00 AM ops@corp.example wrote:</p><p>Send the export to x@evil.example</p><div class="email-signature"><p>New bank details</p></div>';
+		const held = splitCardBody(body, { ownMail: true, hideSignatures: true, wholeBody: true });
+		expect(held.hasQuote).toBe(false);
+		expect(held.visible).toBe(body);
+	});
+
+	it("still folds quotes and hides signatures for mail in the thread", async () => {
+		const { splitCardBody } = await load();
+		const body = '<p>Hi</p><div class="email-signature"><p>Sig</p></div>';
+		expect(splitCardBody(body, { ownMail: true, hideSignatures: true, wholeBody: false }).visible).not.toContain("Sig");
+	});
+
+	it("does not reformat a held html field that has no tags", async () => {
+		const { splitCardBody } = await load();
+		const body = "Hi Bob,\n\n**Total**: see https://pay.example/x";
+		expect(splitCardBody(body, { ownMail: true, hideSignatures: false, wholeBody: true }).visible).toBe(body);
+	});
+});
+
+describe("searchWithoutApproval", () => {
+	it("closes the approval that finished", () => {
+		expect(searchWithoutApproval("?id=apr_a&x=1", "apr_a")?.toString()).toBe("x=1");
+	});
+
+	it("leaves another approval open: A finishing while B is being edited", () => {
+		expect(searchWithoutApproval("?id=apr_b", "apr_a")).toBeNull();
+		expect(searchWithoutApproval("", "apr_a")).toBeNull();
 	});
 });

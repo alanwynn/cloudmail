@@ -617,6 +617,107 @@ export class RulesResource extends Resource {
 	reorder(mailbox: string, ids: string[]) {
 		return this.call("reorderRules", { params: mb(mailbox), body: { ids } });
 	}
+	/** Try a rule on the newest stored mail without saving it. Nothing is changed or sent. */
+	preview(mailbox: string, input: RequestBody<"previewRule">) {
+		return this.call("previewRule", { params: mb(mailbox), body: input });
+	}
+	/** Why a saved rule does, or does not, match one stored message. */
+	test(mailbox: string, ruleId: string, emailId: string) {
+		return this.call("testRule", { params: mb(mailbox, { ruleId }), body: { email_id: emailId } });
+	}
+	/** Messages the rule matched lately, newest first. */
+	runs(mailbox: string, ruleId: string, opts: { limit?: number } = {}) {
+		return this.call("listRuleRuns", {
+			params: mb(mailbox, { ruleId }),
+			query: { limit: opts.limit === undefined ? undefined : String(opts.limit) },
+		});
+	}
+}
+
+/** Installable integrations: which adapters the deployment offers, and installing them (administrators). */
+export class AdaptersResource extends Resource {
+	list() {
+		return this.call("listAdapters", {});
+	}
+	install(type: string) {
+		return this.call("installAdapter", { params: { type } });
+	}
+	/** Also deletes every connection made with it. */
+	remove(type: string) {
+		return this.call("removeAdapter", { params: { type } });
+	}
+}
+
+/**
+ * Connections: configured destinations (a Discord channel, say) that rules
+ * notify with `notify:<id>`, and ticket connections (a GitHub repository's
+ * issues) that rules open tickets in with `create_ticket:<id>`.
+ */
+export class ConnectionsResource extends Resource {
+	list(opts: { adapter?: string; mailbox?: string } = {}) {
+		return this.call("listConnections", { query: { adapter: opts.adapter, mailbox: opts.mailbox } });
+	}
+	/** `secret` is the adapter's credential (for Discord, the channel webhook URL); it is never returned. */
+	create(input: RequestBody<"createConnection">) {
+		return this.call("createConnection", { body: input });
+	}
+	get(id: string) {
+		return this.call("getConnection", { params: { id } });
+	}
+	update(id: string, input: RequestBody<"updateConnection">) {
+		return this.call("updateConnection", { params: { id }, body: input });
+	}
+	delete(id: string) {
+		return this.call("deleteConnection", { params: { id } });
+	}
+	/** Send a sample notification now (a ticket connection: check the token and repository, opening nothing). */
+	test(id: string) {
+		return this.call("testConnection", { params: { id } });
+	}
+	deliveries(id: string, opts: { limit?: number } = {}) {
+		return this.call("listConnectionDeliveries", {
+			params: { id },
+			query: { limit: opts.limit === undefined ? undefined : String(opts.limit) },
+		});
+	}
+	retry(id: string, deliveryId: string) {
+		return this.call("retryConnectionDelivery", { params: { id, deliveryId } });
+	}
+	/** Ticket connections (GitHub Issues): recent tickets, newest first. */
+	tickets(id: string, opts: { limit?: number } = {}) {
+		return this.call("listConnectionTickets", {
+			params: { id },
+			query: { limit: opts.limit === undefined ? undefined : String(opts.limit) },
+		});
+	}
+	/** Try a failed ticket again now; it looks for the issue first, unless its `lastError` says to check the repository by hand. */
+	retryTicket(id: string, ticketId: string) {
+		return this.call("retryConnectionTicket", { params: { id, ticketId } });
+	}
+	adopt(id: string) {
+		return this.call("adoptConnection", { params: { id } });
+	}
+	/**
+	 * Telegram: list the chats that messaged the bot lately, or pair one by
+	 * `chatId` (from that list). Nothing is sent until a chat is paired.
+	 */
+	pair(id: string, chatId?: string) {
+		return this.call("pairConnection", { params: { id }, body: chatId ? { chatId } : {} });
+	}
+}
+
+/** Addresses a mailbox may forward to. Each confirms from its own inbox first. */
+export class ForwardAddressesResource extends Resource {
+	list(mailbox: string) {
+		return this.call("listForwardAddresses", { params: mb(mailbox) });
+	}
+	/** Emails the address a confirmation link; forwarding to it starts once it is confirmed. Tokens need `forwarding:manage`. */
+	add(mailbox: string, address: string) {
+		return this.call("addForwardAddress", { params: mb(mailbox), body: { address } });
+	}
+	remove(mailbox: string, address: string) {
+		return this.call("removeForwardAddress", { params: mb(mailbox, { address }) });
+	}
 }
 
 export class ImportsResource extends Resource {
@@ -873,5 +974,21 @@ export class DomainsResource extends Resource {
 	/** Read-only SES check: sandbox, quota, identity and DKIM records. */
 	testSending(id: string, input: RequestBody<"testDomainSending"> = {}) {
 		return this.call("testDomainSending", { params: { id }, body: input });
+	}
+	/** The domain's own icon and colour, shown on its mailboxes inside the app. */
+	updateLook(id: string, input: RequestBody<"updateDomainLook">) {
+		return this.call("updateDomainLook", { params: { id }, body: input });
+	}
+	/** Upload the domain's picture (base64 PNG, JPEG, WebP or GIF, up to 256 KB). */
+	putLookImage(id: string, input: RequestBody<"putDomainLookImage">) {
+		return this.call("putDomainLookImage", { params: { id }, body: input });
+	}
+	/** Fetch the site's favicon and use it as the domain's picture. */
+	fetchFavicon(id: string) {
+		return this.call("fetchDomainFavicon", { params: { id } });
+	}
+	/** The uploaded picture or favicon (unread `Response`). */
+	lookImage(id: string, version?: string) {
+		return this.download("getDomainLookImage", { params: { id }, ...(version ? { query: { v: version } } : {}) });
 	}
 }

@@ -81,6 +81,7 @@ cloudmail mail search 'from:alice@example.com has:attachment newer_than:7d'
 cloudmail mail send --to bob@example.com --subject 'Hello' --text 'Morning.'
 cloudmail mail reply <message-id> --text 'Thanks, will do.'
 cloudmail draft create --to bob@example.com --subject 'Draft' --body 'Later.'
+cloudmail draft update <draft-id> --body-file reply.html   # other fields are kept
 cloudmail mail send --to bob@example.com --subject 'Q3 plan' --markdown-file plan.md
 
 # Organise
@@ -91,8 +92,12 @@ cloudmail label apply <message-id> <label-id>
 cloudmail mail delete <message-id>
 
 # Automate
+cloudmail rule preview --if automated:is_true --unless sender_known:is_true --then archive
 cloudmail rule create --name Receipts \
     --if subject:contains:receipt --then move_to_folder:archive
+cloudmail forward-address add archive@example.org   # the address confirms from its inbox
+cloudmail rule create --name 'Replies' --when reply_received \
+    --if always:is_true --then forward:archive@example.org
 cloudmail schedule create --to bob@example.com --subject Reminder \
     --text 'As discussed.' --in 4h
 
@@ -123,6 +128,7 @@ cloudmail ai provider test corp-gw --model example/chat-small
 # Review held sends; approve sends exactly the revision you saw
 cloudmail approval list
 cloudmail approval show <approval-id>
+cloudmail approval attachment <approval-id> 0 0 --output-file ./quote.pdf   # a held attachment, by position
 cloudmail approval approve <approval-id>                 # pins the revision it fetched
 cloudmail approval approve <approval-id> --revision 2    # or the one you reviewed
 cloudmail approval revise <approval-id> --body-file fixed.html   # the asking token only
@@ -413,7 +419,11 @@ the hold and no message id:
 }
 ```
 
-Stderr says `held for approval: <approval_id> — a person must approve it at <url>`.
+Stderr says `held for approval: <approval_id>. Nothing was sent.` and puts the
+link on the next line by itself, so a terminal makes it clickable. The link opens
+the held message inside its conversation, where the person approves or rejects
+it, and can edit a single pending message. A deployment that answers with a path gets the configured base URL in
+front of it, so the link is always absolute.
 Branch on `status`, do not retry, and change it with `cloudmail approval revise
 <approval_id>`. This applies to `mail send`, `mail reply`, `mail forward`,
 `draft send`, `schedule create`, `template send` and `sequence enroll`.

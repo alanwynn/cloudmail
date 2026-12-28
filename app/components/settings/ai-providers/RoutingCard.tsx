@@ -16,7 +16,7 @@ import {
 } from "~/queries/ai-providers";
 import type { AiRole, CatalogModel } from "../../../../shared/ai-providers";
 import type { RoleProblem } from "../../../../shared/ai-gateway";
-import { ConfirmDialog, PRIMARY_BUTTON_CLASS, SECONDARY_BUTTON_CLASS } from "../settings-ui";
+import { ConfirmDialog, PRIMARY_BUTTON_CLASS, SECONDARY_BUTTON_CLASS, SettingsCard } from "../settings-ui";
 import {
 	draftProblems,
 	hostOf,
@@ -48,9 +48,12 @@ export function RoutingCard({ provider, data }: { provider: ProviderView; data: 
 	const focusInBar = useRef(false);
 
 	const isActive = data.routing.gatewayProviderId === provider.id;
-	const rows = data.roles.filter((r) => !r.pinned);
+	const scanOnWorkersAi = data.routing.injectionScanner === "workers-ai";
+	const rows = data.roles.filter((r) => !r.pinned && !(scanOnWorkersAi && r.role === "injection_scanner"));
 	const pinned = data.roles.filter((r) => r.pinned);
-	const roleIds = data.roles.map((r) => r.role);
+	// The check has its own switch below: on Workers AI it needs no model here.
+	const roleIds = data.roles.map((r) => r.role).filter((role) => !(scanOnWorkersAi && role === "injection_scanner"));
+	const exceptions = [data.routing.embeddingsMode === "gateway" ? null : "embeddings", scanOnWorkersAi ? "the prompt-injection check" : null].filter(Boolean).join(" and ");
 	const chatModels = modelsForNeed(provider.models, "text");
 	const embedModels = modelsForNeed(provider.models, "embed");
 	const showEmbedChoice = needsEmbeddingsChoice(provider.models, provider.wire);
@@ -107,10 +110,21 @@ export function RoutingCard({ provider, data }: { provider: ProviderView; data: 
 		}
 	}
 
+	async function setScan(on: boolean) {
+		try {
+			await save.mutateAsync({ injectionScanner: on ? "workers-ai" : "gateway" });
+		} catch (e) {
+			const problem = routingProblemsFrom(e)?.[0];
+			if (problem) return void toast.error(problem.reason);
+			toast.error(errorMessage(e, "Couldn't save that."));
+		}
+	}
+
 	return (
-		<div className="space-y-4 rounded-[8px] bg-card p-4 ring-1 ring-border sm:p-5">
+		<SettingsCard>
+		<div className="space-y-4">
 			<div className="flex items-center justify-between gap-3">
-				<h3 ref={headingRef} tabIndex={-1} className="min-w-0 text-sm font-semibold text-text-primary focus:outline-none">
+				<h3 ref={headingRef} tabIndex={-1} className="min-w-0 text-[15px] font-semibold text-text-primary focus:outline-none">
 					Routing <span className="font-normal text-text-tertiary">· {provider.label}</span>
 				</h3>
 				{save.isPending ? <Loader2 size={13} className="animate-spin text-text-tertiary" aria-label="Saving" /> : null}
@@ -120,7 +134,7 @@ export function RoutingCard({ provider, data }: { provider: ProviderView; data: 
 				open={confirmSwitch}
 				onOpenChange={(o) => !o && setConfirmSwitch(false)}
 				title={`Switch to ${provider.label}?`}
-				description={`Every AI feature${data.routing.embeddingsMode === "gateway" ? "" : " except embeddings"} sends mail content to ${hostOf(provider.baseUrl)}. Only one provider is active at a time; Workers AI stays one click away.`}
+				description={`Every AI feature${exceptions ? ` except ${exceptions}` : ""} sends mail content to ${hostOf(provider.baseUrl)}. You can switch back any time.`}
 				confirmLabel="Switch"
 				destructive={false}
 				pending={save.isPending}
@@ -157,8 +171,8 @@ export function RoutingCard({ provider, data }: { provider: ProviderView; data: 
 				) : null}
 			</SwitchRow>
 
-			<ul className="divide-y divide-border/60 rounded-[6px] ring-1 ring-border">
-				<li className="grid gap-1.5 p-3 sm:grid-cols-[minmax(0,11rem)_minmax(0,1fr)] sm:items-center sm:gap-3">
+			<ul className="divide-y divide-border sm:rounded-[6px] sm:ring-1 sm:ring-border">
+				<li className="grid gap-1.5 py-3 sm:px-3 sm:grid-cols-[minmax(0,11rem)_minmax(0,1fr)] sm:items-center sm:gap-3">
 					<span className="text-sm font-medium text-text-primary">Default model</span>
 					<ModelSelect
 						label="Default model"
@@ -175,7 +189,7 @@ export function RoutingCard({ provider, data }: { provider: ProviderView; data: 
 					if (r.role === "embeddings" && !showEmbedPicker) return null;
 					const problem = rowProblem[r.role];
 					return (
-						<li key={r.role} className="grid gap-1.5 p-3 sm:grid-cols-[minmax(0,11rem)_minmax(0,1fr)] sm:items-start sm:gap-3">
+						<li key={r.role} className="grid gap-1.5 py-3 sm:px-3 sm:grid-cols-[minmax(0,11rem)_minmax(0,1fr)] sm:items-start sm:gap-3">
 							<span className="text-sm text-text-primary sm:pt-2">{r.label}</span>
 							<div className="min-w-0 space-y-1">
 								<ModelSelect
@@ -197,7 +211,7 @@ export function RoutingCard({ provider, data }: { provider: ProviderView; data: 
 					);
 				})}
 				{pinned.map((r) => (
-					<li key={r.role} className="grid gap-1.5 p-3 sm:grid-cols-[minmax(0,11rem)_minmax(0,1fr)] sm:items-center sm:gap-3">
+					<li key={r.role} className="grid gap-1.5 py-3 sm:px-3 sm:grid-cols-[minmax(0,11rem)_minmax(0,1fr)] sm:items-center sm:gap-3">
 						<span className="text-sm text-text-primary">{r.label}</span>
 						{/* Same box as a select (height, 1px border + px-2) so the text lines up with the pickers above. */}
 						<span className="inline-flex h-9 items-center gap-1.5 border border-transparent px-2 text-sm text-text-secondary touch:h-11">
@@ -264,16 +278,30 @@ export function RoutingCard({ provider, data }: { provider: ProviderView; data: 
 			) : null}
 
 			<SwitchRow
+				title="Prompt-injection check on Workers AI"
+				checked={scanOnWorkersAi}
+				onChange={(on) => void setScan(on)}
+				disabled={save.isPending || dirty}
+			>
+				<p className="mt-1 text-xs text-text-secondary">
+					Workers AI has a model made for this check, and it finds more than a chat model. When on, the text of
+					messages is sent to Workers AI to be checked.
+				</p>
+				{dirty ? <p className="mt-1 text-xs text-text-tertiary">Save routing first.</p> : null}
+			</SwitchRow>
+
+			<SwitchRow
 				title="Fall back to Workers AI"
 				checked={data.routing.fallbackToWorkersAi}
 				onChange={(on) => void setFallback(on)}
 				disabled={save.isPending}
 			>
 				<p className="mt-1 text-xs text-text-secondary">
-					If your gateway fails, AI features pause. Turn this on to send those requests to Workers AI instead.
+					If your gateway fails, use Workers AI instead of pausing.
 				</p>
 			</SwitchRow>
 		</div>
+		</SettingsCard>
 	);
 }
 

@@ -89,6 +89,9 @@ export function requiredTokenScope(method: string, rawPath: string): RouteScopeR
 	if (under(path, "/api/v1/groups")) return "mailboxes:manage";
 	if (under(path, "/api/v1/templates")) return read ? "mail:read" : "mail:draft";
 	if (under(path, "/api/v1/sequences")) return read ? "mail:read" : "mail:send";
+	// A domain's picture reads like a mailbox on it does: the look rides on the
+	// mailbox list, so a mailbox-scoped token needs the bytes too.
+	if (/^\/api\/v1\/domains\/[^/]+\/look\/image$/.test(path) && read) return "mailbox";
 	if (under(path, "/api/v1/domains")) return "domains:manage";
 	// The Cloudflare token provisions domains: the same admin area.
 	if (under(path, "/api/v1/cloudflare")) return "domains:manage";
@@ -98,6 +101,9 @@ export function requiredTokenScope(method: string, rawPath: string): RouteScopeR
 		return read || path === "/api/v1/suppressions/check" ? "mail:read" : "mailboxes:manage";
 	}
 	if (under(path, "/api/v1/webhooks")) return "webhooks:manage";
+	// Integrations: the same authority as webhooks (the router adds the
+	// administrator and per-mailbox checks).
+	if (under(path, "/api/v1/adapters") || under(path, "/api/v1/connections")) return "webhooks:manage";
 	// Agent inboxes mint mailboxes and tokens: admin-only, mailbox management.
 	if (under(path, "/api/v1/agent-inboxes")) return "mailboxes:manage";
 	// The realtime stream reads mail; it filters to mailboxes the caller may read.

@@ -97,6 +97,7 @@ class SendApproval(_Model):
     subject: Optional[str] = None
     messages: Optional[List[Dict[str, Any]]] = None
     editable: Optional[bool] = None
+    edit_unchecked: Optional[bool] = None
     #: 1 when stored, +1 per edit or revision. Pass it to `approve` so a newer version is never sent unseen.
     revision: Optional[int] = None
     revised_at: Optional[str] = None
@@ -136,6 +137,8 @@ class Webhook(_Model):
     createdAt: Optional[int] = None
     updatedAt: Optional[int] = None
     consecutiveFailures: Optional[int] = None
+    #: "shard" (its own queue) or "legacy" (the deployment's shared queue).
+    engine: Optional[str] = None
 
 
 class WebhookWithSecret(_Model):
